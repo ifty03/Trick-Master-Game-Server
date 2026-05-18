@@ -1,0 +1,38 @@
+import { Router } from "express";
+import { Profile } from "../models/Profile.js";
+import { requireAuth } from "../middleware/auth.js";
+import { mapProfile } from "../lib/serialize.js";
+
+const router = Router();
+
+router.post("/sync", requireAuth, async (req, res) => {
+  try {
+    const { username } = req.body as { username?: string };
+    if (!username?.trim()) {
+      res.status(400).json({ error: "username is required" });
+      return;
+    }
+
+    const profile = await Profile.findOneAndUpdate(
+      { clerkUserId: req.auth!.userId },
+      { clerkUserId: req.auth!.userId, username: username.trim() },
+      { upsert: true, new: true }
+    );
+
+    res.json(mapProfile(profile));
+  } catch (e) {
+    console.error("profile sync error:", e);
+    res.status(500).json({ error: "Failed to sync profile" });
+  }
+});
+
+router.get("/me", requireAuth, async (req, res) => {
+  const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
+  if (!profile) {
+    res.status(404).json({ error: "Profile not found" });
+    return;
+  }
+  res.json(mapProfile(profile));
+});
+
+export default router;
