@@ -2,6 +2,7 @@ import { GameState } from "../models/GameState.js";
 import { Room } from "../models/Room.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { RoundHistory } from "../models/RoundHistory.js";
+import { GameHistory } from "../models/GameHistory.js";
 import {
   allBidsSubmitted,
   allCardsPlayed,
@@ -57,7 +58,7 @@ export async function startGame(roomId: string, hostUserId: string) {
   if (room.status !== "waiting") throw new Error("Game already started");
 
   const playerCount = await RoomPlayer.countDocuments({ roomId });
-  if (playerCount < 3 || playerCount > 10) {
+  if (playerCount < 2 || playerCount > 10) {
     throw new Error("Room needs 3–10 players to start");
   }
 
@@ -224,6 +225,8 @@ export async function playCard(roomId: string, userId: string, card: number) {
         gs.tricksCollected = tricksCollected;
         room.status = "finished";
         await room.save();
+        await gs.save();
+        await saveGameHistory(roomId);
       } else {
         gs.phase = "scoring";
         gs.tricksCollected = tricksCollected;
@@ -239,7 +242,9 @@ export async function playCard(roomId: string, userId: string, card: number) {
     gs.currentTurnSeat = getNextSeat(newTrick[newTrick.length - 1].seat_order, players.length);
   }
 
-  await gs.save();
+  if (gs.phase !== "finished") {
+    await gs.save();
+  }
   const mapped = mapGameState(gs);
   emitGameState(roomId, mapped);
   return mapped;
@@ -289,3 +294,71 @@ export async function continueToNextRound(roomId: string, userId: string) {
   emitGameState(roomId, mapped);
   return mapped;
 }
+
+export async function saveGameHistory(roomId: string) {
+  try {
+    const room = await Room.findById(roomId);
+    if (!room) return;
+
+    const gs = await GameState.findOne({ roomId });
+    if (!gs) return;
+
+    const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+    const roundHistories = await RoundHistory.find({ roomId }).sort({ round: 1 });
+
+    // Map players to final standings
+    const finalStandings = players
+      .map((p) => ({
+        clerkUserId: p.clerkUserId,
+        username: p.username,
+        finalScore: gs.scores[p.clerkUserId] ?? 0,
+        rank: 0,
+      }))
+      .sort((a, b) => b.finalScore - a.finalScore);
+
+    // Assign ranks
+    let currentRank = 1;
+    for (let i = 0; i < finalStandings.length; i++) {
+      if (i > 0 && finalStandings[i].finalScore < finalStandings[i - 1].finalScore) {
+        currentRank = i + 1;
+      }
+      finalStandings[i].rank = currentRank;
+    }
+
+    // Compile rounds
+    const rounds = roundHistories.map((rh) => ({
+      roundNumber: rh.round,
+      playerResults: rh.playerResults.map((pr: any) => ({
+        clerkUserId: pr.clerk_user_id,
+        username: pr.username,
+        bid: pr.bid,
+        collected: pr.collected,
+        pointsEarned: pr.points_earned,
+      })),
+    }));
+
+    // Create consolidated history
+    await GameHistory.create({
+      roomId: room._id,
+      roomName: room.name,
+      creatorId: room.creatorId,
+      cardsPerPlayer: room.cardsPerPlayer,
+      totalRounds: room.totalRounds,
+      players: finalStandings,
+      rounds,
+    });
+
+    // Cleanup active room documents to stay within free MongoDB storage limits
+    await Promise.all([
+      RoundHistory.deleteMany({ roomId }),
+      GameState.deleteOne({ roomId }),
+      RoomPlayer.deleteMany({ roomId }),
+      Room.deleteOne({ _id: roomId }),
+    ]);
+
+    console.log(`[GameService] Completed game ${roomId} archived, and active records successfully deleted.`);
+  } catch (err) {
+    console.error(`[GameService] Error saving game history for room ${roomId}:`, err);
+  }
+}
+

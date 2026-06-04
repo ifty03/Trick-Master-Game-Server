@@ -5,6 +5,7 @@ const roomPlayerSchema = new Schema(
     roomId: { type: Schema.Types.ObjectId, ref: "Room", required: true, index: true },
     clerkUserId: { type: String, required: true, index: true },
     username: { type: String, required: true },
+    avatarUrl: { type: String, default: "" },
     seatOrder: { type: Number, required: true },
   },
   { timestamps: { createdAt: "joinedAt", updatedAt: true } }

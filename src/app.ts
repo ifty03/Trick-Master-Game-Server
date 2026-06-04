@@ -12,6 +12,10 @@ app.use(
 );
 app.use(express.json());
 
+app.get("/", (req, res) => {
+  res.send("CardGame Server is running!");
+});
+
 app.use("/api", router);
 
 export default app;

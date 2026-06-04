@@ -4,6 +4,7 @@ import { requireAuth } from "../middleware/auth.js";
 import * as gameService from "../services/gameService.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { mapRoomPlayer } from "../lib/serialize.js";
+import { GameHistory } from "../models/GameHistory.js";
 
 const router = Router();
 
@@ -14,12 +15,66 @@ router.get("/:roomId", requireAuth, async (req, res) => {
   }
 
   const roomId = req.params.roomId as string;
-  const gameState = await gameService.getGameState(roomId);
-  const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+  let gameState = await gameService.getGameState(roomId);
+  let players: any[] = [];
+
+  if (gameState) {
+    const dbPlayers = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+    players = dbPlayers.map((p) => mapRoomPlayer(p));
+  } else {
+    // If no active game state is found, see if the game has completed and has been archived
+    const history = await GameHistory.findOne({ roomId });
+    if (history) {
+      // Reconstruct a mock completed game state and player list to satisfy final standings/leaderboard page
+      players = history.players.map((p) => ({
+        id: p.clerkUserId,
+        room_id: roomId,
+        clerk_user_id: p.clerkUserId,
+        username: p.username,
+        seat_order: p.rank,
+        joined_at: history.completedAt.toISOString(),
+      }));
+
+      const scores: Record<string, number> = {};
+      const bids: Record<string, number> = {};
+      const tricksCollected: Record<string, number> = {};
+      
+      history.players.forEach((p) => {
+        scores[p.clerkUserId] = p.finalScore;
+        const lastRound = history.rounds[history.rounds.length - 1];
+        if (lastRound) {
+          const pr = lastRound.playerResults.find((r) => r.clerkUserId === p.clerkUserId);
+          if (pr) {
+            bids[p.clerkUserId] = pr.bid;
+            tricksCollected[p.clerkUserId] = pr.collected;
+          }
+        }
+      });
+
+      gameState = {
+        id: String(history._id),
+        room_id: roomId,
+        current_round: history.totalRounds,
+        dealer_seat: 1,
+        current_turn_seat: 1,
+        phase: "finished",
+        hands: {},
+        bids,
+        bids_revealed: true,
+        tricks_collected: tricksCollected,
+        current_trick: [],
+        scores,
+        updated_at: history.completedAt.toISOString(),
+      } as any;
+    } else {
+      res.status(404).json({ error: "Game not found" });
+      return;
+    }
+  }
 
   res.json({
     game_state: gameState,
-    players: players.map((p) => mapRoomPlayer(p)),
+    players,
   });
 });
 

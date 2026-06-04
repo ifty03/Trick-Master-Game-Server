@@ -7,15 +7,29 @@ const router = Router();
 
 router.post("/sync", requireAuth, async (req, res) => {
   try {
-    const { username } = req.body as { username?: string };
+    const { username, email, avatarUrl } = req.body as { username?: string; email?: string; avatarUrl?: string };
     if (!username?.trim()) {
       res.status(400).json({ error: "username is required" });
       return;
     }
 
+    const existing = await Profile.findOne({
+      username: new RegExp(`^${username.trim()}$`, "i"),
+      clerkUserId: { $ne: req.auth!.userId },
+    });
+    if (existing) {
+      res.status(400).json({ error: "Username is already taken" });
+      return;
+    }
+
     const profile = await Profile.findOneAndUpdate(
       { clerkUserId: req.auth!.userId },
-      { clerkUserId: req.auth!.userId, username: username.trim() },
+      { 
+        clerkUserId: req.auth!.userId, 
+        username: username.trim(),
+        email: email?.trim() || "",
+        avatarUrl: avatarUrl?.trim() || "",
+      },
       { upsert: true, new: true }
     );
 

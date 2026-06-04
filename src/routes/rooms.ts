@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { Room } from "../models/Room.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { GameState } from "../models/GameState.js";
+import { Profile } from "../models/Profile.js";
 import { requireAuth } from "../middleware/auth.js";
 import { generateShortId } from "../lib/gameLogic.js";
 import { mapRoom, mapRoomPlayer } from "../lib/serialize.js";
@@ -72,14 +73,34 @@ router.post("/", requireAuth, async (req, res) => {
     const username =
       (req.body as { username?: string }).username?.trim() || "Player";
 
+    const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
+    const avatarUrl = profile?.avatarUrl || "";
+
     const player = await RoomPlayer.create({
       roomId: room._id,
       clerkUserId: req.auth!.userId,
       username,
+      avatarUrl,
       seatOrder: 1,
     });
 
     emitLobbyUpdate();
+
+    // Auto-delete room if not started in 10 minutes
+    setTimeout(async () => {
+      try {
+        const currentRoom = await Room.findById(room._id);
+        if (currentRoom && currentRoom.status === "waiting") {
+          await Room.deleteOne({ _id: room._id });
+          await RoomPlayer.deleteMany({ roomId: room._id });
+          emitRoomUpdate(String(room._id), { status: "deleted" });
+          emitLobbyUpdate();
+          console.log(`[AutoDelete] Room ${room._id} deleted due to inactivity.`);
+        }
+      } catch (err) {
+        console.error(`[AutoDelete] Error deleting room ${room._id}:`, err);
+      }
+    }, 600000);
 
     res.status(201).json({
       room: mapRoom(room),
@@ -155,10 +176,14 @@ router.post("/:id/join", requireAuth, async (req, res) => {
       return;
     }
 
+    const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
+    const avatarUrl = profile?.avatarUrl || "";
+
     const player = await RoomPlayer.create({
       roomId: room._id,
       clerkUserId: req.auth!.userId,
       username: username?.trim() || "Player",
+      avatarUrl,
       seatOrder: count + 1,
     });
 
