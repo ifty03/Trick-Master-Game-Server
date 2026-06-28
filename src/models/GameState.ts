@@ -17,8 +17,16 @@ const gameStateSchema = new Schema(
     tricksCollected: { type: Schema.Types.Mixed, default: {} },
     currentTrick: { type: [Schema.Types.Mixed], default: [] },
     scores: { type: Schema.Types.Mixed, default: {} },
+    waitingForPlayer: {
+      type: {
+        clerkUserId: { type: String },
+        username: { type: String },
+        rejoinDeadline: { type: Date },
+      },
+      default: null,
+    },
   },
-  { timestamps: { createdAt: true, updatedAt: true } }
+  { timestamps: { createdAt: true, updatedAt: true }, optimisticConcurrency: true }
 );
 
 export const GameState = mongoose.model("GameState", gameStateSchema);

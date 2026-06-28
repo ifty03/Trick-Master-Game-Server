@@ -1,19 +1,37 @@
 import { Router } from "express";
 import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
 import { Room } from "../models/Room.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { GameState } from "../models/GameState.js";
 import { Profile } from "../models/Profile.js";
 import { requireAuth } from "../middleware/auth.js";
 import { generateShortId } from "../lib/gameLogic.js";
-import { mapRoom, mapRoomPlayer } from "../lib/serialize.js";
-import { emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate } from "../socket/index.js";
+import { mapGameState, mapRoom, mapRoomPlayer } from "../lib/serialize.js";
+import { emitGameState, emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate } from "../socket/index.js";
 import * as gameService from "../services/gameService.js";
+import { schedulePlayerRemoval } from "../lib/disconnectTimeouts.js";
 
 const router = Router();
 
 router.get("/", requireAuth, async (req, res) => {
   try {
+    // ?active=true → return rooms the authenticated user is currently playing in
+    if (req.query.active === "true") {
+      const myPlayers = await RoomPlayer.find({ clerkUserId: req.auth!.userId });
+      if (!myPlayers.length) { res.json([]); return; }
+      const roomIds = myPlayers.map((p) => p.roomId);
+      const activeRooms = await Room.find({ _id: { $in: roomIds }, status: "playing" });
+      const result = activeRooms
+        .map((room) => {
+          const player = myPlayers.find((p) => String(p.roomId) === String(room._id));
+          return player ? { room: mapRoom(room), player: mapRoomPlayer(player) } : null;
+        })
+        .filter(Boolean);
+      res.json(result);
+      return;
+    }
+
     const status = (req.query.status as string) || "waiting";
     const rooms = await Room.find({ status })
       .sort({ createdAt: -1 })
@@ -66,7 +84,7 @@ router.post("/", requireAuth, async (req, res) => {
       cardsPerPlayer,
       totalRounds,
       currentRound: 0,
-      password: password?.trim() || null,
+      password: password?.trim() ? await bcrypt.hash(password.trim(), 10) : null,
       shortId,
     });
 
@@ -112,6 +130,68 @@ router.post("/", requireAuth, async (req, res) => {
   }
 });
 
+
+router.post("/:id/disconnect", requireAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      res.status(400).json({ error: "Invalid room id" }); return;
+    }
+    const roomId = req.params.id as string;
+    const userId = req.auth!.userId;
+
+    const room = await Room.findById(roomId);
+    if (!room || room.status !== "playing") { res.json({ ok: true }); return; }
+
+    const player = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
+    if (!player) { res.json({ ok: true }); return; }
+
+    const rejoinDeadline = new Date(Date.now() + 2 * 60 * 1000);
+    player.disconnectedAt = new Date();
+    await player.save();
+
+    const gs = await GameState.findOne({ roomId });
+    if (gs) {
+      gs.waitingForPlayer = { clerkUserId: userId, username: player.username, rejoinDeadline };
+      await gs.save();
+      emitGameState(roomId, mapGameState(gs));
+    }
+
+    schedulePlayerRemoval(roomId, userId, async () => {
+      const rp = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
+      if (rp?.disconnectedAt) await gameService.removePlayerFromActiveGame(roomId, userId);
+    }, 2 * 60 * 1000);
+
+    res.json({ ok: true, rejoin_deadline: rejoinDeadline.toISOString() });
+  } catch (e) {
+    console.error("disconnect error:", e);
+    res.status(500).json({ error: "Failed to register disconnect" });
+  }
+});
+
+router.post("/:id/quit", requireAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      res.status(400).json({ error: "Invalid room id" }); return;
+    }
+    const roomId = req.params.id as string;
+    const userId = req.auth!.userId;
+    const room = await Room.findById(roomId);
+
+    if (room?.status === "playing") {
+      await gameService.removePlayerFromActiveGame(roomId, userId);
+    } else {
+      await RoomPlayer.deleteOne({ roomId, clerkUserId: userId });
+      const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+      emitRoomPlayers(roomId, players.map((p) => mapRoomPlayer(p)));
+      emitLobbyUpdate();
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("quit error:", e);
+    res.status(500).json({ error: "Failed to quit" });
+  }
+});
+
 router.get("/:id", requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) {
     res.status(400).json({ error: "Invalid room id" });
@@ -154,9 +234,12 @@ router.post("/:id/join", requireAuth, async (req, res) => {
     }
 
     const { username, password } = req.body as { username?: string; password?: string };
-    if (room.password && room.password !== password) {
-      res.status(403).json({ error: "Incorrect password" });
-      return;
+    if (room.password) {
+      const valid = password ? await bcrypt.compare(password, room.password) : false;
+      if (!valid) {
+        res.status(403).json({ error: "Incorrect password" });
+        return;
+      }
     }
 
     const existing = await RoomPlayer.findOne({
@@ -206,12 +289,20 @@ router.delete("/:id/leave", requireAuth, async (req, res) => {
       return;
     }
 
-    await RoomPlayer.deleteOne({
-      roomId: req.params.id,
-      clerkUserId: req.auth!.userId,
-    });
-
     const roomId = req.params.id as string;
+    const userId = req.auth!.userId;
+
+    // If the game is already running, route through the active-game removal so
+    // seats are renumbered and the turn advances — a raw delete would corrupt it.
+    const room = await Room.findById(roomId);
+    if (room?.status === "playing") {
+      await gameService.removePlayerFromActiveGame(roomId, userId);
+      res.json({ ok: true });
+      return;
+    }
+
+    await RoomPlayer.deleteOne({ roomId, clerkUserId: userId });
+
     const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
     const mapped = players.map((p) => mapRoomPlayer(p));
     emitRoomPlayers(roomId, mapped);

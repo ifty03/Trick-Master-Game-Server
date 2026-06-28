@@ -7,6 +7,7 @@ const roomPlayerSchema = new Schema(
     username: { type: String, required: true },
     avatarUrl: { type: String, default: "" },
     seatOrder: { type: Number, required: true },
+    disconnectedAt: { type: Date, default: null },
   },
   { timestamps: { createdAt: "joinedAt", updatedAt: true } }
 );

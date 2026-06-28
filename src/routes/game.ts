@@ -3,8 +3,11 @@ import mongoose from "mongoose";
 import { requireAuth } from "../middleware/auth.js";
 import * as gameService from "../services/gameService.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
-import { mapRoomPlayer } from "../lib/serialize.js";
+import { GameState } from "../models/GameState.js";
+import { mapGameState, mapRoomPlayer } from "../lib/serialize.js";
 import { GameHistory } from "../models/GameHistory.js";
+import { cancelPlayerRemoval } from "../lib/disconnectTimeouts.js";
+import { emitGameState } from "../socket/index.js";
 
 const router = Router();
 
@@ -21,6 +24,27 @@ router.get("/:roomId", requireAuth, async (req, res) => {
   if (gameState) {
     const dbPlayers = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
     players = dbPlayers.map((p) => mapRoomPlayer(p));
+
+    // When a player who was flagged as disconnected fetches their game state,
+    // treat it as a rejoin: clear the waiting flag and cancel the removal timer.
+    const userId = req.auth!.userId;
+    const gs = await GameState.findOne({ roomId });
+    if (gs) {
+      if (gs.waitingForPlayer?.clerkUserId === userId) {
+        cancelPlayerRemoval(roomId, userId);
+        RoomPlayer.findOneAndUpdate(
+          { roomId, clerkUserId: userId },
+          { $set: { disconnectedAt: null } }
+        ).then(async () => {
+          const freshGs = await GameState.findOne({ roomId });
+          if (freshGs) {
+            freshGs.waitingForPlayer = null;
+            await freshGs.save();
+            emitGameState(roomId, mapGameState(freshGs));
+          }
+        }).catch(() => {});
+      }
+    }
   } else {
     // If no active game state is found, see if the game has completed and has been archived
     const history = await GameHistory.findOne({ roomId });

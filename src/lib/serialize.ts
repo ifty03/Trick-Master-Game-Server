@@ -79,6 +79,7 @@ export function mapGameState(doc: any) {
     currentTrick: unknown[];
     scores: Record<string, number>;
     updatedAt?: Date;
+    waitingForPlayer?: { clerkUserId: string; username: string; rejoinDeadline: Date } | null;
   };
   return {
     id: toId(d),
@@ -94,6 +95,13 @@ export function mapGameState(doc: any) {
     current_trick: d.currentTrick,
     scores: d.scores,
     updated_at: d.updatedAt?.toISOString() ?? new Date().toISOString(),
+    waiting_for_player: d.waitingForPlayer
+      ? {
+          clerk_user_id: d.waitingForPlayer.clerkUserId,
+          username: d.waitingForPlayer.username,
+          rejoin_deadline: d.waitingForPlayer.rejoinDeadline.toISOString(),
+        }
+      : null,
   };
 }
 
