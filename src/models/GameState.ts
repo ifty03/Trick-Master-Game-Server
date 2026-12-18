@@ -16,6 +16,8 @@ const gameStateSchema = new Schema(
     bidsRevealed: { type: Boolean, default: false },
     tricksCollected: { type: Schema.Types.Mixed, default: {} },
     currentTrick: { type: [Schema.Types.Mixed], default: [] },
+    // The trick just completed (see lib/engine.ts applyPlay).
+    lastTrick: { type: [Schema.Types.Mixed], default: [] },
     scores: { type: Schema.Types.Mixed, default: {} },
     // When the server acts for whoever is due (see lib/deadlines.ts, lib/sweeper.ts).
     turnDeadline: { type: Date, default: null, index: true },

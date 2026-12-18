@@ -37,6 +37,8 @@ export interface EngineState {
   scores: Record<string, number>;
   /** This round's challenges (duels). */
   challenges?: Challenge[];
+  /** The trick just completed, so apps can animate it without seeing other hands. */
+  lastTrick?: TrickCard[];
 }
 
 export interface RoundResult {
@@ -75,6 +77,7 @@ function clone(s: EngineState): EngineState {
     currentTrick: [...(s.currentTrick ?? [])],
     scores: { ...(s.scores ?? {}) },
     challenges: (s.challenges ?? []).map((c) => ({ ...c })),
+    lastTrick: [...(s.lastTrick ?? [])],
   };
 }
 
@@ -254,6 +257,7 @@ export function applyPlay(
 
   // Trick complete
   const winner = determineTrickWinner(s.currentTrick);
+  s.lastTrick = [...s.currentTrick];
   s.tricksCollected[winner.clerk_user_id] =
     (s.tricksCollected[winner.clerk_user_id] ?? 0) + calculateTrickPoints(s.currentTrick);
   s.currentTrick = [];
@@ -285,6 +289,7 @@ export function nextRound(prev: EngineState, players: PlayerInput[]): EngineStat
   s.tricksCollected = tricks;
   s.currentTrick = [];
   s.challenges = [];
+  s.lastTrick = [];
   return s;
 }
 

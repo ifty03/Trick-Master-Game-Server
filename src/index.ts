@@ -6,6 +6,11 @@ import { initSocket } from "./socket/index.js";
 import { markEveryoneAwayAfterRestart } from "./services/gameService.js";
 import { startSweeper } from "./lib/sweeper.js";
 
+// Never let one failed promise take the whole game server down.
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unhandled promise rejection:", reason);
+});
+
 async function main() {
   await connectDb();
 

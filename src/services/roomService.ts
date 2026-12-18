@@ -8,6 +8,7 @@ import { emitLobbyUpdate, emitRoomUpdate, emitToRoom, emitToUser } from "../sock
 import { sendPush } from "./pushService.js";
 import { BOT_NAMES, BOT_PREFIX, isBotId, MAX_BOTS } from "../lib/bots.js";
 import * as gameService from "./gameService.js";
+import { blockedBy, whoBlocked } from "./safetyService.js";
 
 /** A waiting table nobody starts is removed after this long. */
 export const WAITING_ROOM_TTL_MS = 10 * 60 * 1000;
@@ -114,8 +115,11 @@ export async function invite(roomId: string, fromId: string, userIds: string[]) 
   if (!me) throw new Error("You are not at this table");
   const ids = [...new Set(userIds.filter((u) => typeof u === "string" && u && u !== fromId))].slice(0, MAX_INVITED);
   if (!ids.length) throw new Error("Nobody to invite");
+  // Players who blocked you get no invite (and aren't told why).
+  const blockers = await whoBlocked(fromId, ids);
+  const reach = ids.filter((id) => !blockers.has(id));
   await Room.updateOne({ _id: roomId }, { $addToSet: { invitedIds: { $each: ids } } });
-  await notifyInvited(ids, {
+  if (reach.length) await notifyInvited(reach, {
     room_id: roomId,
     room_name: room.name,
     short_id: room.shortId ?? null,
@@ -193,7 +197,8 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
   };
   // Players still on the leaderboard are in the old game's channel.
   emitToRoom(oldRoomId, "rematch", note);
-  await notifyInvited(others, note);
+  const blockers = await whoBlocked(userId, others);
+  await notifyInvited(others.filter((id) => !blockers.has(id)), note);
   return { room, created: true };
 }
 
@@ -250,7 +255,8 @@ export async function recentPlayers(userId: string, limit = 20) {
       else seen.set(p.clerkUserId, { clerk_user_id: p.clerkUserId, username: p.username, games: 1, last_played: (g as unknown as { completedAt: Date }).completedAt });
     }
   }
-  const list = [...seen.values()].slice(0, limit);
+  const blocked = new Set(await blockedBy(userId));
+  const list = [...seen.values()].filter((x) => !blocked.has(x.clerk_user_id)).slice(0, limit);
   const profiles = await Profile.find({ clerkUserId: { $in: list.map((x) => x.clerk_user_id) } })
     .select("clerkUserId avatarUrl username")
     .lean();

@@ -2,7 +2,7 @@ import type { Server as HttpServer } from "http";
 import { Server } from "socket.io";
 import { config } from "../config.js";
 import { GameState } from "../models/GameState.js";
-import { mapGameState } from "../lib/serialize.js";
+import { mapGameState, viewFor } from "../lib/serialize.js";
 import { setPlayerAway, setPlayerOnline } from "../services/gameService.js";
 import { canSwearRevenge, roastHit, roastNickname } from "../services/roastService.js";
 import { HITS_PER_SECOND, RateLimiter } from "../lib/roast.js";
@@ -84,7 +84,7 @@ export function initSocket(httpServer: HttpServer): Server {
         // Reconnect / rejoin: give the player their seat back from the autopilot.
         if (userId) await setPlayerOnline(roomId, userId);
         const gs = await GameState.findOne({ roomId });
-        if (gs) socket.emit("game:state", mapGameState(gs));
+        if (gs) socket.emit("game:state", viewFor(mapGameState(gs), socket.data.userId));
       } catch {
         // non-critical — client will fetch state via REST if needed
       }
@@ -203,8 +203,9 @@ export function emitLobbyUpdate() {
   io?.to("lobby").emit("lobby:updated");
 }
 
-export function emitRoomUpdate(roomId: string, payload: unknown) {
-  io?.to(`room:${roomId}`).emit("room:updated", payload);
+export function emitRoomUpdate(roomId: string, payload: Record<string, unknown>) {
+  // room_id lets an app that follows two tables tell the updates apart.
+  io?.to(`room:${roomId}`).emit("room:updated", { room_id: roomId, ...payload });
 }
 
 export function emitRoomPlayers(roomId: string, players: unknown) {
@@ -226,6 +227,15 @@ export function emitToRoom(roomId: string, event: string, payload: unknown) {
   io?.to(`room:${roomId}`).emit(event, payload);
 }
 
-export function emitGameState(roomId: string, gameState: unknown) {
-  io?.to(`room:${roomId}`).emit("game:state", gameState);
+/** Send each phone at the table its own view of the game (its own hand only). */
+export function emitGameState(roomId: string, gameState: { hands?: Record<string, number[]> }) {
+  if (!io) return;
+  // fetchSockets on one server resolves in call order, so updates keep their order.
+  void io
+    .in(`room:${roomId}`)
+    .fetchSockets()
+    .then((sockets) => {
+      for (const s of sockets) s.emit("game:state", viewFor(gameState, s.data?.userId as string | undefined));
+    })
+    .catch((err) => console.error("[Socket] emitGameState error:", err));
 }

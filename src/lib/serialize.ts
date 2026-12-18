@@ -92,6 +92,8 @@ export function mapGameState(doc: any) {
     bidsRevealed: boolean;
     tricksCollected: Record<string, number>;
     currentTrick: unknown[];
+    lastTrick?: unknown[];
+    __v?: number;
     scores: Record<string, number>;
     updatedAt?: Date;
     turnDeadline?: Date | null;
@@ -108,11 +110,16 @@ export function mapGameState(doc: any) {
     dealer_seat: d.dealerSeat,
     current_turn_seat: d.currentTurnSeat,
     phase: d.phase,
+    // Full hands stay on the server: send a state through viewFor() before it leaves.
     hands: d.hands,
+    hand_counts: Object.fromEntries(Object.entries(d.hands ?? {}).map(([k, v]) => [k, (v ?? []).length])),
     bids: d.bids,
     bids_revealed: d.bidsRevealed,
     tricks_collected: d.tricksCollected,
     current_trick: d.currentTrick,
+    last_trick: d.lastTrick ?? [],
+    // Goes up with every save: apps ignore an update older than the one they show.
+    rev: d.__v ?? 0,
     scores: d.scores,
     updated_at: d.updatedAt?.toISOString() ?? new Date().toISOString(),
     turn_deadline: d.turnDeadline ? new Date(d.turnDeadline).toISOString() : null,
@@ -130,6 +137,15 @@ export function mapGameState(doc: any) {
     // Kept so older app versions don't break; the rejoin countdown is gone.
     waiting_for_player: null,
   };
+}
+
+/**
+ * What one player may see of a game: their own hand only, and how many cards
+ * everyone holds. Anyone else (a spectator) sees no hands at all.
+ */
+export function viewFor<T extends { hands?: Record<string, number[]> }>(state: T, userId?: string): T {
+  const own = userId ? state.hands?.[userId] : undefined;
+  return { ...state, hands: own ? { [userId!]: own } : {} };
 }
 
 export function mapGameHistory(doc: any) {

@@ -6,11 +6,25 @@ import { RoomPlayer } from "../models/RoomPlayer.js";
 import { GameState } from "../models/GameState.js";
 import { Profile } from "../models/Profile.js";
 import { requireAuth } from "../middleware/auth.js";
-import { mapRoom, mapRoomPlayer } from "../lib/serialize.js";
+import { mapRoom, mapRoomPlayer, viewFor } from "../lib/serialize.js";
 import { emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate } from "../socket/index.js";
 import * as gameService from "../services/gameService.js";
 import { invalidateRoast } from "../services/roastService.js";
 import * as roomService from "../services/roomService.js";
+import { cleanName, isOffensive, ROOM_NAME_MAX, seatName } from "../lib/names.js";
+import { withRoomLock } from "../lib/roomLock.js";
+import { rateLimit } from "../lib/rateLimit.js";
+import { blockedBy } from "../services/safetyService.js";
+
+const createLimit = rateLimit("create", 20, 10 * 60_000);
+const joinLimit = rateLimit("join", 30, 60_000); // also slows down password guessing
+const inviteLimit = rateLimit("invite", 30, 60_000);
+
+/** A whole number from the app, clamped to [min, max], or the fallback. */
+function intIn(v: unknown, min: number, max: number, fallback: number) {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
 const router = Router();
 
@@ -37,7 +51,9 @@ router.get("/", requireAuth, async (req, res) => {
     }
 
     const status = (req.query.status as string) || "waiting";
-    const rooms = await Room.find({ status })
+    // Tables hosted by players you blocked are hidden.
+    const blocked = await blockedBy(req.auth!.userId);
+    const rooms = await Room.find({ status: String(status), ...(blocked.length ? { creatorId: { $nin: blocked } } : {}) })
       .sort({ createdAt: -1 })
       .limit(20);
     res.json(rooms.map((r) => mapRoom(r)));
@@ -48,16 +64,21 @@ router.get("/", requireAuth, async (req, res) => {
 });
 
 router.get("/search/:shortId", requireAuth, async (req, res) => {
-  const shortIdStr = (req.params.shortId as string).toUpperCase();
-  const room = await Room.findOne({ shortId: shortIdStr });
-  if (!room) {
-    res.status(404).json({ error: "Room not found" });
-    return;
+  try {
+    const shortIdStr = String(req.params.shortId).toUpperCase().slice(0, 12);
+    const room = await Room.findOne({ shortId: shortIdStr });
+    if (!room) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+    res.json(mapRoom(room));
+  } catch (e) {
+    console.error("search room error:", e);
+    res.status(500).json({ error: "Failed to find the room" });
   }
-  res.json(mapRoom(room));
 });
 
-router.post("/", requireAuth, async (req, res) => {
+router.post("/", requireAuth, createLimit, async (req, res) => {
   try {
     const { name, cards_per_player, total_rounds, password, roast_mode, challenge_mode } = req.body as {
       name?: string;
@@ -68,18 +89,27 @@ router.post("/", requireAuth, async (req, res) => {
       challenge_mode?: boolean;
     };
 
-    if (!name?.trim()) {
+    const roomName = cleanName(name, ROOM_NAME_MAX);
+    if (!roomName) {
       res.status(400).json({ error: "Room name is required" });
       return;
     }
+    if (isOffensive(roomName)) {
+      res.status(400).json({ error: "Please choose a different table name" });
+      return;
+    }
+    if (typeof password === "string" && password.length > 64) {
+      res.status(400).json({ error: "Password is too long" });
+      return;
+    }
 
-    const cardsPerPlayer = Math.min(15, Math.max(10, cards_per_player ?? 10));
-    const totalRounds = Math.max(1, total_rounds ?? 3);
+    const cardsPerPlayer = intIn(cards_per_player, 10, 15, 10);
+    const totalRounds = intIn(total_rounds, 1, 20, 3);
 
     const { room, player } = await roomService.createRoom({
-      name: name.trim(),
+      name: roomName,
       creatorId: req.auth!.userId,
-      username: (req.body as { username?: string }).username?.trim() || "Player",
+      username: await seatName(req.auth!.userId, (req.body as { username?: string }).username),
       cardsPerPlayer,
       totalRounds,
       passwordHash: password?.trim() ? await bcrypt.hash(password.trim(), 10) : null,
@@ -141,29 +171,35 @@ router.post("/:id/quit", requireAuth, async (req, res) => {
 });
 
 router.get("/:id", requireAuth, async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.id)) {
-    res.status(400).json({ error: "Invalid room id" });
-    return;
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      res.status(400).json({ error: "Invalid room id" });
+      return;
+    }
+
+    const room = await Room.findById(req.params.id);
+    if (!room) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+
+    const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
+    const gameState = await gameService.getGameState(String(room._id));
+
+    res.json({
+      room: mapRoom(room),
+      players: players.map((p) => mapRoomPlayer(p)),
+      // Only your own hand; someone not at the table sees no hands.
+      game_state: gameState ? viewFor(gameState, req.auth!.userId) : null,
+    });
+  } catch (e) {
+    console.error("get room error:", e);
+    res.status(500).json({ error: "Failed to load the room" });
   }
-
-  const room = await Room.findById(req.params.id);
-  if (!room) {
-    res.status(404).json({ error: "Room not found" });
-    return;
-  }
-
-  const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
-  const gameState = await GameState.findOne({ roomId: room._id });
-
-  res.json({
-    room: mapRoom(room),
-    players: players.map((p) => mapRoomPlayer(p)),
-    game_state: gameState ? (await gameService.getGameState(String(room._id))) : null,
-  });
 });
 
 // Invite players (from your recent players) to this waiting table.
-router.post("/:id/invite", requireAuth, async (req, res) => {
+router.post("/:id/invite", requireAuth, inviteLimit, async (req, res) => {
   try {
     const roomId = req.params.id as string;
     if (!mongoose.isValidObjectId(roomId)) {
@@ -183,7 +219,7 @@ router.post("/:id/invite", requireAuth, async (req, res) => {
 });
 
 // Practice against bots: makes the table and starts the game straight away.
-router.post("/practice", requireAuth, async (req, res) => {
+router.post("/practice", requireAuth, createLimit, async (req, res) => {
   try {
     const b = (req.body ?? {}) as {
       username?: string;
@@ -195,28 +231,28 @@ router.post("/practice", requireAuth, async (req, res) => {
     };
     const { room, gameState } = await roomService.createPractice({
       userId: req.auth!.userId,
-      username: b.username?.trim() || "Player",
-      bots: Number.isFinite(b.bots) ? Number(b.bots) : 3,
-      cardsPerPlayer: Math.min(15, Math.max(10, b.cards_per_player ?? 10)),
-      totalRounds: Math.min(10, Math.max(1, b.total_rounds ?? 3)),
+      username: await seatName(req.auth!.userId, b.username),
+      bots: intIn(b.bots, 1, 5, 3),
+      cardsPerPlayer: intIn(b.cards_per_player, 10, 15, 10),
+      totalRounds: intIn(b.total_rounds, 1, 10, 3),
       roastMode: b.roast_mode !== false,
       challengeMode: b.challenge_mode !== false,
     });
-    res.status(201).json({ room: mapRoom(room), game_state: gameState });
+    res.status(201).json({ room: mapRoom(room), game_state: gameState ? viewFor(gameState, req.auth!.userId) : null });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to start practice" });
   }
 });
 
 // Rematch a finished game (:id is the finished game's room id).
-router.post("/:id/rematch", requireAuth, async (req, res) => {
+router.post("/:id/rematch", requireAuth, createLimit, async (req, res) => {
   try {
     const roomId = req.params.id as string;
     if (!mongoose.isValidObjectId(roomId)) {
       res.status(400).json({ error: "Invalid room id" });
       return;
     }
-    const username = (req.body as { username?: string })?.username?.trim() || "Player";
+    const username = await seatName(req.auth!.userId, (req.body as { username?: string })?.username);
     const { room, created } = await roomService.rematch(roomId, req.auth!.userId, username);
     res.status(created ? 201 : 200).json({ room: mapRoom(room), created });
   } catch (e) {
@@ -224,7 +260,7 @@ router.post("/:id/rematch", requireAuth, async (req, res) => {
   }
 });
 
-router.post("/:id/join", requireAuth, async (req, res) => {
+router.post("/:id/join", requireAuth, joinLimit, async (req, res) => {
   try {
     const roomId = req.params.id as string;
     if (!mongoose.isValidObjectId(roomId)) {
@@ -232,67 +268,75 @@ router.post("/:id/join", requireAuth, async (req, res) => {
       return;
     }
 
-    const room = await Room.findById(roomId);
-    if (!room) {
-      res.status(404).json({ error: "Room not found" });
-      return;
-    }
-
-    if (room.status !== "waiting") {
-      res.status(400).json({ error: "Game already started" });
-      return;
-    }
-
-    const { username, password } = req.body as { username?: string; password?: string };
-    // Invited players (rematch, invites) skip the password.
-    const invited = (room.invitedIds ?? []).includes(req.auth!.userId);
-    if (room.password && !invited) {
-      const valid = password ? await bcrypt.compare(password, room.password) : false;
-      if (!valid) {
-        res.status(403).json({ error: "Incorrect password" });
-        return;
-      }
-    }
-
-    const existing = await RoomPlayer.findOne({
-      roomId: room._id,
-      clerkUserId: req.auth!.userId,
-    });
-
-    if (existing) {
-      const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
-      res.json({ room: mapRoom(room), players: players.map((p) => mapRoomPlayer(p)) });
-      return;
-    }
-
-    const count = await RoomPlayer.countDocuments({ roomId: room._id });
-    if (count >= 10) {
-      res.status(400).json({ error: "Room is full" });
-      return;
-    }
-
-    const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
-    const avatarUrl = profile?.avatarUrl || "";
-
-    const player = await RoomPlayer.create({
-      roomId: room._id,
-      clerkUserId: req.auth!.userId,
-      username: username?.trim() || "Player",
-      avatarUrl,
-      seatOrder: count + 1,
-    });
-
-    const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
-    const mapped = players.map((p) => mapRoomPlayer(p));
-    emitRoomPlayers(String(room._id), mapped);
-    emitLobbyUpdate();
-
-    res.json({ room: mapRoom(room), players: mapped, player: mapRoomPlayer(player) });
+    // One join at a time per table, so two players can't take the last seat
+    // (or the same seat number) at once.
+    await withRoomLock(roomId, () => joinRoom(req, res, roomId));
   } catch (e) {
     console.error("join room error:", e);
     res.status(500).json({ error: "Failed to join room" });
   }
 });
+
+async function joinRoom(req: any, res: any, roomId: string) {
+  const room = await Room.findById(roomId);
+  if (!room) {
+    res.status(404).json({ error: "Room not found" });
+    return;
+  }
+
+  if (room.status !== "waiting") {
+    res.status(400).json({ error: "Game already started" });
+    return;
+  }
+
+  const { username, password } = req.body as { username?: string; password?: string };
+  // Invited players (rematch, invites) skip the password.
+  const invited = (room.invitedIds ?? []).includes(req.auth!.userId);
+  if (room.password && !invited) {
+    const valid = password ? await bcrypt.compare(password, room.password) : false;
+    if (!valid) {
+      res.status(403).json({ error: "Incorrect password" });
+      return;
+    }
+  }
+
+  const existing = await RoomPlayer.findOne({
+    roomId: room._id,
+    clerkUserId: req.auth!.userId,
+  });
+
+  if (existing) {
+    const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
+    res.json({ room: mapRoom(room), players: players.map((p) => mapRoomPlayer(p)) });
+    return;
+  }
+
+  const seated = await RoomPlayer.find({ roomId: room._id }).select("seatOrder").lean();
+  const count = seated.length;
+  if (count >= 10) {
+    res.status(400).json({ error: "Room is full" });
+    return;
+  }
+
+  const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
+  const avatarUrl = profile?.avatarUrl || "";
+
+  const player = await RoomPlayer.create({
+    roomId: room._id,
+    clerkUserId: req.auth!.userId,
+    username: await seatName(req.auth!.userId, username),
+    avatarUrl,
+    // After the highest seat, so a gap left by someone who walked out isn't doubled up.
+    seatOrder: Math.max(0, ...seated.map((p) => p.seatOrder ?? 0)) + 1,
+  });
+
+  const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
+  const mapped = players.map((p) => mapRoomPlayer(p));
+  emitRoomPlayers(String(room._id), mapped);
+  emitLobbyUpdate();
+
+  res.json({ room: mapRoom(room), players: mapped, player: mapRoomPlayer(player) });
+}
 
 router.delete("/:id/leave", requireAuth, async (req, res) => {
   try {
@@ -393,9 +437,13 @@ router.post("/:id/roast", requireAuth, async (req, res) => {
 router.post("/:id/start", requireAuth, async (req, res) => {
   try {
     const roomId = req.params.id as string;
+    if (!mongoose.isValidObjectId(roomId)) {
+      res.status(400).json({ error: "Invalid room id" });
+      return;
+    }
     const gameState = await gameService.startGame(roomId, req.auth!.userId);
     emitLobbyUpdate();
-    res.json({ game_state: gameState });
+    res.json({ game_state: viewFor(gameState, req.auth!.userId) });
   } catch (e) {
     const message = e instanceof Error ? e.message : "Failed to start game";
     res.status(400).json({ error: message });

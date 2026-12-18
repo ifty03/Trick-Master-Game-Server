@@ -99,6 +99,7 @@ function engineState(gs: GameDoc): EngineState {
     currentTrick: (gs.currentTrick ?? []) as EngineState["currentTrick"],
     scores: (gs.scores ?? {}) as Record<string, number>,
     challenges: (gs.challenges ?? []) as EngineState["challenges"],
+    lastTrick: (gs.lastTrick ?? []) as EngineState["currentTrick"],
   };
 }
 
@@ -114,7 +115,8 @@ function writeState(gs: GameDoc, s: EngineState) {
   gs.currentTrick = s.currentTrick;
   gs.scores = s.scores;
   gs.challenges = s.challenges ?? [];
-  for (const k of ["hands", "bids", "tricksCollected", "currentTrick", "scores", "challenges"]) gs.markModified(k);
+  gs.lastTrick = s.lastTrick ?? [];
+  for (const k of ["hands", "bids", "tricksCollected", "currentTrick", "scores", "challenges", "lastTrick"]) gs.markModified(k);
 }
 
 function statusOf(ctx: Ctx, userId: string | undefined): PlayerStatus | undefined {

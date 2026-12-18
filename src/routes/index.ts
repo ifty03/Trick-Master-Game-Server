@@ -4,6 +4,8 @@ import roomsRouter from "./rooms.js";
 import gameRouter from "./game.js";
 import historyRouter from "./history.js";
 import adminRouter from "./admin.js";
+import reportsRouter from "./reports.js";
+import clientErrorsRouter from "./clientErrors.js";
 
 const router = Router();
 
@@ -16,5 +18,7 @@ router.use("/rooms", roomsRouter);
 router.use("/game", gameRouter);
 router.use("/history", historyRouter);
 router.use("/admin", adminRouter);
+router.use("/reports", reportsRouter);
+router.use("/client-errors", clientErrorsRouter);
 
 export default router;
