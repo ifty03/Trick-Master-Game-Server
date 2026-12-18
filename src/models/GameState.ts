@@ -8,7 +8,7 @@ const gameStateSchema = new Schema(
     currentTurnSeat: { type: Number, default: 1 },
     phase: {
       type: String,
-      enum: ["dealing", "bidding", "playing", "scoring", "finished"],
+      enum: ["dealing", "bidding", "challenge", "playing", "scoring", "finished"],
       default: "dealing",
     },
     hands: { type: Schema.Types.Mixed, default: {} },
@@ -17,14 +17,20 @@ const gameStateSchema = new Schema(
     tricksCollected: { type: Schema.Types.Mixed, default: {} },
     currentTrick: { type: [Schema.Types.Mixed], default: [] },
     scores: { type: Schema.Types.Mixed, default: {} },
-    waitingForPlayer: {
-      type: {
-        clerkUserId: { type: String },
-        username: { type: String },
-        rejoinDeadline: { type: Date },
-      },
-      default: null,
-    },
+    // When the server acts for whoever is due (see lib/deadlines.ts, lib/sweeper.ts).
+    turnDeadline: { type: Date, default: null, index: true },
+    // Players who tapped "Ready" on the round results screen.
+    readyPlayers: { type: [String], default: [] },
+    // Roast moments: preset nicknames given this round ({ [userId]: { id, by } }),
+    // and hit counts per target and action ({ [userId]: { slap: 3, … } }).
+    nicknames: { type: Schema.Types.Mixed, default: {} },
+    // Challenge mode: this round's duels (see lib/engine.ts issueChallenge).
+    challenges: { type: [Schema.Types.Mixed], default: [] },
+    // The results of the round just finished (shown on the results screen).
+    lastRoundResults: { type: [Schema.Types.Mixed], default: [] },
+    // No default: an empty default filled in on load would be written back on
+    // the next save and wipe counts added meanwhile by a direct $inc.
+    roastStats: { type: Schema.Types.Mixed, default: undefined },
   },
   { timestamps: { createdAt: true, updatedAt: true }, optimisticConcurrency: true }
 );

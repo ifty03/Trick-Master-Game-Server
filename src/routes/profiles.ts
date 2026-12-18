@@ -5,6 +5,9 @@ import { RoomPlayer } from "../models/RoomPlayer.js";
 import { requireAuth } from "../middleware/auth.js";
 import { mapProfile, mapRoomPlayer } from "../lib/serialize.js";
 import { emitLobbyUpdate, emitRoomPlayers } from "../socket/index.js";
+import { recentPlayers } from "../services/roomService.js";
+import { playerStats } from "../services/statsService.js";
+import { isExpoPushToken } from "../services/pushService.js";
 import * as gameService from "../services/gameService.js";
 
 const router = Router();
@@ -44,6 +47,52 @@ router.post("/sync", requireAuth, async (req, res) => {
   }
 });
 
+// People you've played with lately (for invites).
+router.get("/stats", requireAuth, async (req, res) => {
+  try {
+    res.json(await playerStats(req.auth!.userId));
+  } catch (e) {
+    console.error("stats error:", e);
+    res.status(500).json({ error: "Failed to load your stats" });
+  }
+});
+
+router.get("/recent", requireAuth, async (req, res) => {
+  try {
+    res.json(await recentPlayers(req.auth!.userId));
+  } catch (e) {
+    console.error("recent players error:", e);
+    res.status(500).json({ error: "Failed to load recent players" });
+  }
+});
+
+// Save this phone's push token (or remove it, e.g. on sign-out).
+router.post("/push-token", requireAuth, async (req, res) => {
+  const token = (req.body as { token?: unknown })?.token;
+  if (!isExpoPushToken(token)) {
+    res.status(400).json({ error: "Invalid push token" });
+    return;
+  }
+  // A phone belongs to one account at a time.
+  await Profile.updateMany({ clerkUserId: { $ne: req.auth!.userId } }, { $pull: { pushTokens: token } });
+  const r = await Profile.updateOne({ clerkUserId: req.auth!.userId }, { $addToSet: { pushTokens: token } });
+  if (!r.matchedCount) {
+    res.status(404).json({ error: "Profile not found" });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+router.delete("/push-token", requireAuth, async (req, res) => {
+  const token = (req.body as { token?: unknown })?.token;
+  if (!isExpoPushToken(token)) {
+    res.status(400).json({ error: "Invalid push token" });
+    return;
+  }
+  await Profile.updateOne({ clerkUserId: req.auth!.userId }, { $pull: { pushTokens: token } });
+  res.json({ ok: true });
+});
+
 router.get("/me", requireAuth, async (req, res) => {
   const profile = await Profile.findOne({ clerkUserId: req.auth!.userId });
   if (!profile) {
@@ -64,8 +113,8 @@ router.delete("/me", requireAuth, async (req, res) => {
       const roomId = String(p.roomId);
       const room = await Room.findById(roomId);
       if (room?.status === "playing") {
-        // Cleanly remove from active games so the table isn't corrupted
-        await gameService.removePlayerFromActiveGame(roomId, userId);
+        // Leave active games cleanly: the autopilot finishes their seat
+        await gameService.leaveGame(roomId, userId);
       } else {
         await RoomPlayer.deleteOne({ _id: p._id });
         const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });

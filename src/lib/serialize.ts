@@ -16,6 +16,9 @@ export function mapProfile(doc: any) {
   };
 }
 
+/** Stands in for a private room's password in API responses. Not a secret. */
+export const PRIVATE_PLACEHOLDER = "protected";
+
 export function mapRoom(doc: any) {
   const d = doc as {
     _id: Types.ObjectId;
@@ -27,6 +30,9 @@ export function mapRoom(doc: any) {
     currentRound: number;
     password?: string | null;
     shortId?: string | null;
+    roastMode?: boolean;
+    challengeMode?: boolean;
+    practice?: boolean;
     createdAt?: Date;
   };
   return {
@@ -37,8 +43,15 @@ export function mapRoom(doc: any) {
     cards_per_player: d.cardsPerPlayer,
     total_rounds: d.totalRounds,
     current_round: d.currentRound,
-    password: d.password ?? null,
+    // Never send the password hash: it could be cracked offline. Older app
+    // versions only check whether `password` is set (to show the lock), so
+    // they get a fixed placeholder; newer ones read `is_private`.
+    is_private: !!d.password,
+    password: d.password ? PRIVATE_PLACEHOLDER : null,
     short_id: d.shortId ?? null,
+    roast_mode: d.roastMode ?? false,
+    challenge_mode: d.challengeMode ?? false,
+    practice: d.practice ?? false,
     created_at: d.createdAt?.toISOString() ?? new Date().toISOString(),
   };
 }
@@ -51,6 +64,7 @@ export function mapRoomPlayer(doc: any) {
     username: string;
     avatarUrl: string;
     seatOrder: number;
+    status?: string;
     joinedAt?: Date;
   };
   return {
@@ -60,6 +74,7 @@ export function mapRoomPlayer(doc: any) {
     username: d.username,
     avatar_url: d.avatarUrl ?? "",
     seat_order: d.seatOrder,
+    status: d.status ?? "online",
     joined_at: d.joinedAt?.toISOString() ?? new Date().toISOString(),
   };
 }
@@ -79,7 +94,12 @@ export function mapGameState(doc: any) {
     currentTrick: unknown[];
     scores: Record<string, number>;
     updatedAt?: Date;
-    waitingForPlayer?: { clerkUserId: string; username: string; rejoinDeadline: Date } | null;
+    turnDeadline?: Date | null;
+    readyPlayers?: string[];
+    nicknames?: Record<string, { id: string; by: string }>;
+    roastStats?: Record<string, Record<string, number>>;
+    challenges?: { challengerId: string; targetId: string; status: string; createdAt: number; expiresAt: number }[];
+    lastRoundResults?: unknown[];
   };
   return {
     id: toId(d),
@@ -95,13 +115,20 @@ export function mapGameState(doc: any) {
     current_trick: d.currentTrick,
     scores: d.scores,
     updated_at: d.updatedAt?.toISOString() ?? new Date().toISOString(),
-    waiting_for_player: d.waitingForPlayer
-      ? {
-          clerk_user_id: d.waitingForPlayer.clerkUserId,
-          username: d.waitingForPlayer.username,
-          rejoin_deadline: d.waitingForPlayer.rejoinDeadline.toISOString(),
-        }
-      : null,
+    turn_deadline: d.turnDeadline ? new Date(d.turnDeadline).toISOString() : null,
+    ready_players: d.readyPlayers ?? [],
+    nicknames: d.nicknames ?? {},
+    roast_stats: d.roastStats ?? {},
+    challenges: (d.challenges ?? []).map((c) => ({
+      challenger_id: c.challengerId,
+      target_id: c.targetId,
+      status: c.status,
+      created_at: new Date(c.createdAt).toISOString(),
+      expires_at: new Date(c.expiresAt).toISOString(),
+    })),
+    round_results: d.lastRoundResults ?? [],
+    // Kept so older app versions don't break; the rejoin countdown is gone.
+    waiting_for_player: null,
   };
 }
 
@@ -114,6 +141,8 @@ export function mapGameHistory(doc: any) {
     cards_per_player: doc.cardsPerPlayer,
     total_rounds: doc.totalRounds,
     completed_at: doc.completedAt?.toISOString() ?? new Date().toISOString(),
+    roast_mode: doc.roastMode ?? false,
+    roast_stats: doc.roastStats ?? {},
     players: (doc.players ?? []).map((p: any) => ({
       clerk_user_id: p.clerkUserId,
       username: p.username,
@@ -128,6 +157,7 @@ export function mapGameHistory(doc: any) {
         bid: pr.bid,
         collected: pr.collected,
         points_earned: pr.pointsEarned,
+        ...(pr.duels?.length ? { duels: pr.duels } : {}),
       })),
     })),
   };

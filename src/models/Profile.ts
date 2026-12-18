@@ -6,6 +6,8 @@ const profileSchema = new Schema(
     username: { type: String, required: true },
     email: { type: String, default: "" },
     avatarUrl: { type: String, default: "" },
+    // Expo push tokens, one per phone. Never sent to other players.
+    pushTokens: { type: [String], default: [] },
   },
   { timestamps: true }
 );

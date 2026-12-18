@@ -2,16 +2,19 @@ import type { Server as HttpServer } from "http";
 import { Server } from "socket.io";
 import { config } from "../config.js";
 import { GameState } from "../models/GameState.js";
-import { Room } from "../models/Room.js";
-import { RoomPlayer } from "../models/RoomPlayer.js";
 import { mapGameState } from "../lib/serialize.js";
-import { schedulePlayerRemoval, cancelPlayerRemoval } from "../lib/disconnectTimeouts.js";
-import { removePlayerFromActiveGame } from "../services/gameService.js";
+import { setPlayerAway, setPlayerOnline } from "../services/gameService.js";
+import { canSwearRevenge, roastHit, roastNickname } from "../services/roastService.js";
+import { HITS_PER_SECOND, RateLimiter } from "../lib/roast.js";
+import { EMOTE_BURST, EMOTES_PER_SECOND, isEmoteId } from "../lib/emotes.js";
+import { RoomPlayer } from "../models/RoomPlayer.js";
+import { setPresenceCheck } from "../services/turnNotify.js";
+import { userIdFromToken } from "../lib/verifyToken.js";
+
+type Ack = (res: { ok: boolean; reason?: string }) => void;
+const ackOf = (fn: unknown): Ack => (typeof fn === "function" ? (fn as Ack) : () => {});
 
 let io: Server | null = null;
-
-// How long a player who fully closes the app has to rejoin before being removed.
-const REJOIN_WINDOW_MS = 2 * 60 * 1000;
 
 export function initSocket(httpServer: HttpServer): Server {
   io = new Server(httpServer, {
@@ -20,32 +23,66 @@ export function initSocket(httpServer: HttpServer): Server {
       methods: ["GET", "POST"],
     },
   });
+  // "Your turn" pushes go only to players whose app isn't on screen.
+  setPresenceCheck(isOnScreen);
+
+  // Who is this socket? The app sends its sign-in token and protocol version
+  // when it connects. Old apps send neither: they still connect unless
+  // REQUIRE_SOCKET_AUTH or MIN_PROTOCOL say otherwise.
+  io.use(async (socket, next) => {
+    const auth = (socket.handshake.auth ?? {}) as { token?: unknown; v?: unknown };
+    const protocol = typeof auth.v === "number" ? auth.v : 0;
+    if (protocol < config.minProtocol) return next(new Error("update_required"));
+    socket.data.protocol = protocol;
+    if (typeof auth.token === "string" && auth.token) {
+      socket.data.authUserId = (await userIdFromToken(auth.token)) ?? undefined;
+    }
+    if (config.requireSocketAuth && !socket.data.authUserId) return next(new Error("unauthorized"));
+    next();
+  });
 
   io.on("connection", (socket) => {
+    /**
+     * The user this socket may act as. A verified socket is only ever its own
+     * user, whatever id the app sends; an old app without a token is trusted
+     * unless REQUIRE_SOCKET_AUTH is on.
+     */
+    const actingAs = (claimed: unknown): string | undefined => {
+      const verified = socket.data.authUserId as string | undefined;
+      if (verified) return claimed === undefined || claimed === verified ? verified : undefined;
+      if (config.requireSocketAuth) return undefined;
+      return typeof claimed === "string" && claimed.length > 0 && claimed.length < 200 ? claimed : undefined;
+    };
+
     socket.on("join:lobby", () => {
       socket.join("lobby");
     });
 
+    // The app reports when it goes to the background, for "your turn" pushes.
+    socket.on("presence", (payload: { background?: unknown } | null) => {
+      socket.data.background = payload?.background === true;
+    });
+
+    // A personal channel for invites.
+    socket.on("join:user", (payload: { userId?: unknown } | null) => {
+      const userId = actingAs(payload?.userId);
+      if (userId) socket.join(`user:${userId}`);
+    });
+
     socket.on("join:room", async (payload: string | { roomId?: string; userId?: string }) => {
       const roomId = typeof payload === "string" ? payload : payload?.roomId;
-      const userId = typeof payload === "string" ? undefined : payload?.userId;
-      if (!roomId) return;
+      // Watching a room needs no identity; taking a seat back needs the right one.
+      const claimed = typeof payload === "string" ? undefined : payload?.userId;
+      const userId = claimed === undefined ? undefined : actingAs(claimed);
+      if (!roomId || typeof roomId !== "string") return;
 
       socket.data.roomId = roomId;
       if (userId) socket.data.userId = userId;
       socket.join(`room:${roomId}`);
 
       try {
-        // Reconnect / rejoin: this player is back, so cancel any pending removal
-        // (e.g. they briefly backgrounded the app) and clear the disconnect flag.
-        if (userId) {
-          cancelPlayerRemoval(roomId, userId);
-          const player = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
-          if (player?.disconnectedAt) {
-            player.disconnectedAt = null;
-            await player.save();
-          }
-        }
+        // Reconnect / rejoin: give the player their seat back from the autopilot.
+        if (userId) await setPlayerOnline(roomId, userId);
         const gs = await GameState.findOne({ roomId });
         if (gs) socket.emit("game:state", mapGameState(gs));
       } catch {
@@ -55,42 +92,98 @@ export function initSocket(httpServer: HttpServer): Server {
 
     socket.on("leave:room", (roomId: string) => {
       if (roomId) socket.leave(`room:${roomId}`);
-      // Intentional leave — don't treat the upcoming disconnect as a quit
+      // Intentional leave — don't treat the upcoming disconnect as a drop.
       socket.data.roomId = undefined;
       socket.data.userId = undefined;
     });
 
-    // App fully closed → socket drops and won't reconnect. Give the player a
-    // 2-minute window to rejoin before removing them. A backgrounded app keeps
-    // (or quickly re-establishes) its socket, so this won't fire for it.
+    // ── Roast moments ────────────────────────────────────────────────────
+    // Everything is checked on the server: roast mode on, both players at the
+    // table, and the target missed their bid (or came last). Each socket has
+    // its own rate limits, so one phone cannot flood the table.
+    const hitLimit = new RateLimiter(HITS_PER_SECOND);
+    const nickLimit = new RateLimiter(0.5, 2);
+    const revengeLimit = new RateLimiter(0.2, 1);
+    const emoteLimit = new RateLimiter(EMOTES_PER_SECOND, EMOTE_BURST);
+    const who = () => ({ roomId: socket.data?.roomId as string | undefined, userId: socket.data?.userId as string | undefined });
+
+    socket.on("roast:hit", async (payload: { targetId?: string; type?: string }, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const { roomId, userId } = who();
+      if (!roomId || !userId || !payload?.targetId) return ack({ ok: false, reason: "Not at a table" });
+      if (!hitLimit.take()) return ack({ ok: false, reason: "Too fast" });
+      try {
+        const res = await roastHit(roomId, userId, payload.targetId, payload.type);
+        if (!res.ok) return ack(res);
+        // The sender already played it locally; everyone else sees it now.
+        socket.to(`room:${roomId}`).emit("roast:hit", { from_id: userId, target_id: payload.targetId, type: payload.type });
+        ack({ ok: true });
+      } catch (err) {
+        console.error("[Socket] roast:hit error:", err);
+        ack({ ok: false, reason: "Server error" });
+      }
+    });
+
+    socket.on("roast:nickname", async (payload: { targetId?: string; nickname?: string }, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const { roomId, userId } = who();
+      if (!roomId || !userId || !payload?.targetId) return ack({ ok: false, reason: "Not at a table" });
+      if (!nickLimit.take()) return ack({ ok: false, reason: "Too fast" });
+      try {
+        const res = await roastNickname(roomId, userId, payload.targetId, payload.nickname);
+        if (!res.ok) return ack(res);
+        io?.to(`room:${roomId}`).emit("roast:nickname", { from_id: userId, target_id: payload.targetId, nickname: payload.nickname });
+        ack({ ok: true });
+      } catch (err) {
+        console.error("[Socket] roast:nickname error:", err);
+        ack({ ok: false, reason: "Server error" });
+      }
+    });
+
+    socket.on("roast:revenge", async (_payload: unknown, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const { roomId, userId } = who();
+      if (!roomId || !userId) return ack({ ok: false, reason: "Not at a table" });
+      if (!revengeLimit.take()) return ack({ ok: false, reason: "Too fast" });
+      try {
+        if (!(await canSwearRevenge(roomId, userId))) return ack({ ok: false, reason: "Nothing to avenge" });
+        io?.to(`room:${roomId}`).emit("roast:revenge", { from_id: userId });
+        ack({ ok: true });
+      } catch (err) {
+        console.error("[Socket] roast:revenge error:", err);
+        ack({ ok: false, reason: "Server error" });
+      }
+    });
+
+    // Quick emote: shown over the sender's seat on everyone else's phone.
+    socket.on("emote", async (payload: unknown, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const { roomId, userId } = who();
+      if (!roomId || !userId) return ack({ ok: false, reason: "Not at a table" });
+      const emote = (payload as { emote?: unknown } | null)?.emote;
+      if (!isEmoteId(emote)) return ack({ ok: false, reason: "Unknown emote" });
+      if (!emoteLimit.take()) return ack({ ok: false, reason: "Too fast" });
+      try {
+        if (!(await RoomPlayer.exists({ roomId, clerkUserId: userId }))) return ack({ ok: false, reason: "Not at this table" });
+        socket.to(`room:${roomId}`).emit("emote", { from_id: userId, emote });
+        ack({ ok: true });
+      } catch (err) {
+        console.error("[Socket] emote error:", err);
+        ack({ ok: false, reason: "Server error" });
+      }
+    });
+
+    // Connection lost: mark the player away. They get a short grace period on
+    // their turn, then the autopilot plays for them until they reconnect.
     socket.on("disconnect", async () => {
       const roomId = socket.data?.roomId as string | undefined;
       const userId = socket.data?.userId as string | undefined;
       if (!roomId || !userId || !io) return;
-
       try {
-        // If the same user still has another live socket in the room (quick
-        // reconnect / second device), they're not actually gone.
+        // Same user still has another live socket in the room → not actually gone.
         const sockets = await io.in(`room:${roomId}`).fetchSockets();
         if (sockets.some((s) => s.data?.userId === userId)) return;
-
-        const room = await Room.findById(roomId);
-        if (!room || room.status !== "playing") return;
-        const player = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
-        if (!player) return;
-
-        player.disconnectedAt = new Date();
-        await player.save();
-
-        schedulePlayerRemoval(
-          roomId,
-          userId,
-          async () => {
-            const rp = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
-            if (rp?.disconnectedAt) await removePlayerFromActiveGame(roomId, userId);
-          },
-          REJOIN_WINDOW_MS
-        );
+        await setPlayerAway(roomId, userId);
       } catch (err) {
         console.error("[Socket] disconnect handler error:", err);
       }
@@ -105,18 +198,34 @@ export function getIO(): Server {
   return io;
 }
 
+// Emitters are no-ops until the socket server exists (e.g. in tests).
 export function emitLobbyUpdate() {
-  getIO().to("lobby").emit("lobby:updated");
+  io?.to("lobby").emit("lobby:updated");
 }
 
 export function emitRoomUpdate(roomId: string, payload: unknown) {
-  getIO().to(`room:${roomId}`).emit("room:updated", payload);
+  io?.to(`room:${roomId}`).emit("room:updated", payload);
 }
 
 export function emitRoomPlayers(roomId: string, players: unknown) {
-  getIO().to(`room:${roomId}`).emit("room:players", players);
+  io?.to(`room:${roomId}`).emit("room:players", players);
+}
+
+/** Is this player looking at the app at this table right now? */
+export async function isOnScreen(roomId: string, userId: string) {
+  if (!io) return true;
+  const sockets = await io.in(`room:${roomId}`).fetchSockets();
+  return sockets.some((s) => s.data?.userId === userId && !s.data?.background);
+}
+
+export function emitToUser(userId: string, event: string, payload: unknown) {
+  io?.to(`user:${userId}`).emit(event, payload);
+}
+
+export function emitToRoom(roomId: string, event: string, payload: unknown) {
+  io?.to(`room:${roomId}`).emit(event, payload);
 }
 
 export function emitGameState(roomId: string, gameState: unknown) {
-  getIO().to(`room:${roomId}`).emit("game:state", gameState);
+  io?.to(`room:${roomId}`).emit("game:state", gameState);
 }

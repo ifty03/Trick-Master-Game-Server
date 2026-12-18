@@ -7,7 +7,15 @@ const roomPlayerSchema = new Schema(
     username: { type: String, required: true },
     avatarUrl: { type: String, default: "" },
     seatOrder: { type: Number, required: true },
-    disconnectedAt: { type: Date, default: null },
+    // online: connected · away: connection lost, short grace period ·
+    // autopilot: the bot plays until they come back · left: quit, the bot
+    // plays their seat for the rest of the game (their score is kept).
+    status: {
+      type: String,
+      enum: ["online", "away", "autopilot", "left"],
+      default: "online",
+    },
+    awaySince: { type: Date, default: null },
   },
   { timestamps: { createdAt: "joinedAt", updatedAt: true } }
 );
