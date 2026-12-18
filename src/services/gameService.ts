@@ -1,38 +1,345 @@
+import mongoose from "mongoose";
 import { GameState } from "../models/GameState.js";
 import { Room } from "../models/Room.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { RoundHistory } from "../models/RoundHistory.js";
 import { GameHistory } from "../models/GameHistory.js";
+import { shuffledSeatOrders, type PlayerInput } from "../lib/gameLogic.js";
 import {
-  allBidsSubmitted,
-  allCardsPlayed,
-  calculateRoundResults,
-  calculateTrickPoints,
-  dealCards,
-  determineTrickWinner,
-  generateDeck,
-  getDealerForRound,
-  getFirstPlayerSeat,
-  getNextBidderSeat,
-  getNextSeat,
-  shuffledSeatOrders,
-  type PlayerInput,
-  type TrickCard,
-} from "../lib/gameLogic.js";
-import { cancelPlayerRemoval } from "../lib/disconnectTimeouts.js";
+  applyBid,
+  issueChallenge,
+  pendingChallenges,
+  respondChallenge,
+  startPlay,
+  applyPlay,
+  currentActor,
+  deal,
+  initialState,
+  nextRound,
+  type EngineState,
+} from "../lib/engine.js";
+import { chooseBid, choosePlay } from "../lib/autopilot.js";
+import { countAutoMove, countMove, recordFinish, recordStart } from "./analytics.js";
+import {
+  ABANDON_MS,
+  HOST_HANDOVER_MS,
+  TURN_MS,
+  deadlineFor,
+  isBot,
+  type PlayerStatus,
+} from "../lib/deadlines.js";
+import { withRoomLock } from "../lib/roomLock.js";
 import { mapGameState, mapRoomPlayer } from "../lib/serialize.js";
 import { emitGameState, emitRoomPlayers, emitRoomUpdate } from "../socket/index.js";
-import { clearGameTimeout, resetGameTimeout } from "../lib/gameTimeouts.js";
-import { clearTurnTimeout, resetTurnTimeout } from "../lib/turnTimeouts.js";
+import { missedBid, ROAST_SCORING_MS } from "../lib/roast.js";
+import { invalidateRoast } from "./roastService.js";
+import { forgetRoom, notifyTurn } from "./turnNotify.js";
+import { BOT_ACCEPT_CHANCE, BOT_CHALLENGE_CHANCE, isBotId } from "../lib/bots.js";
 
-async function getPlayersForRoom(roomId: string): Promise<PlayerInput[]> {
-  const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
-  return players.map((p) => ({
-    clerkUserId: p.clerkUserId,
-    username: p.username,
-    seatOrder: p.seatOrder,
-  }));
+// ---------------------------------------------------------------------------
+// Loading and saving
+// ---------------------------------------------------------------------------
+
+type RoomDoc = InstanceType<typeof Room>;
+type GameDoc = InstanceType<typeof GameState>;
+type PlayerDoc = InstanceType<typeof RoomPlayer>;
+
+interface Ctx {
+  roomId: string;
+  room: RoomDoc;
+  gs: GameDoc;
+  docs: PlayerDoc[];
+  players: PlayerInput[];
 }
+
+async function load(roomId: string): Promise<Ctx | null> {
+  const [room, gs, docs] = await Promise.all([
+    Room.findById(roomId),
+    GameState.findOne({ roomId }),
+    RoomPlayer.find({ roomId }).sort({ seatOrder: 1 }),
+  ]);
+  if (!room || !gs) return null;
+  return {
+    roomId,
+    room,
+    gs,
+    docs,
+    players: docs.map((p) => ({ clerkUserId: p.clerkUserId, username: p.username, seatOrder: p.seatOrder })),
+  };
+}
+
+async function mustLoad(roomId: string): Promise<Ctx> {
+  const ctx = await load(roomId);
+  if (!ctx) throw new Error("Game not found");
+  return ctx;
+}
+
+/** Serialize work per room, and retry once if another writer beat us to the save. */
+function locked<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
+  return withRoomLock(roomId, async () => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof mongoose.Error.VersionError) return fn();
+      throw err;
+    }
+  });
+}
+
+function engineState(gs: GameDoc): EngineState {
+  return {
+    phase: gs.phase as EngineState["phase"],
+    currentRound: gs.currentRound,
+    dealerSeat: gs.dealerSeat,
+    currentTurnSeat: gs.currentTurnSeat,
+    hands: (gs.hands ?? {}) as Record<string, number[]>,
+    bids: (gs.bids ?? {}) as Record<string, number | null>,
+    bidsRevealed: gs.bidsRevealed,
+    tricksCollected: (gs.tricksCollected ?? {}) as Record<string, number>,
+    currentTrick: (gs.currentTrick ?? []) as EngineState["currentTrick"],
+    scores: (gs.scores ?? {}) as Record<string, number>,
+    challenges: (gs.challenges ?? []) as EngineState["challenges"],
+    lastTrick: (gs.lastTrick ?? []) as EngineState["currentTrick"],
+  };
+}
+
+function writeState(gs: GameDoc, s: EngineState) {
+  gs.phase = s.phase;
+  gs.currentRound = s.currentRound;
+  gs.dealerSeat = s.dealerSeat;
+  gs.currentTurnSeat = s.currentTurnSeat;
+  gs.hands = s.hands;
+  gs.bids = s.bids;
+  gs.bidsRevealed = s.bidsRevealed;
+  gs.tricksCollected = s.tricksCollected;
+  gs.currentTrick = s.currentTrick;
+  gs.scores = s.scores;
+  gs.challenges = s.challenges ?? [];
+  gs.lastTrick = s.lastTrick ?? [];
+  for (const k of ["hands", "bids", "tricksCollected", "currentTrick", "scores", "challenges", "lastTrick"]) gs.markModified(k);
+}
+
+function statusOf(ctx: Ctx, userId: string | undefined): PlayerStatus | undefined {
+  return ctx.docs.find((d) => d.clerkUserId === userId)?.status as PlayerStatus | undefined;
+}
+
+/** Set the deadline for whoever must act next. */
+function schedule(ctx: Ctx, now = Date.now()) {
+  const s = engineState(ctx.gs);
+  const actor = currentActor(s, ctx.players);
+  const status = statusOf(ctx, actor?.clerkUserId);
+  let deadline = deadlineFor(s.phase, status, now);
+  // A bot leading a fresh trick waits for the trick-won animation to finish.
+  if (deadline && isBot(status) && s.phase === "playing" && s.currentTrick.length === 0) {
+    deadline = new Date(deadline.getTime() + 2000);
+  }
+  // Roast mode: give everyone time to roast whoever missed their bid.
+  if (deadline && s.phase === "scoring" && ctx.room.roastMode && missedBid(s.bids, s.tricksCollected).length > 0) {
+    deadline = new Date(now + ROAST_SCORING_MS);
+  }
+  ctx.gs.turnDeadline = deadline;
+}
+
+function publishPlayers(ctx: Ctx) {
+  emitRoomPlayers(ctx.roomId, ctx.docs.map((d) => mapRoomPlayer(d)));
+}
+
+async function commit(ctx: Ctx) {
+  await ctx.gs.save();
+  invalidateRoast(ctx.roomId);
+  const mapped = mapGameState(ctx.gs);
+  emitGameState(ctx.roomId, mapped);
+  pushTurn(ctx);
+  return mapped;
+}
+
+/** Push "your turn" / "you've been challenged" to players whose app is in the background. */
+function pushTurn(ctx: Ctx) {
+  const s = engineState(ctx.gs);
+  const actor = currentActor(s, ctx.players);
+  const nameOf = (uid: string) => ctx.players.find((p) => p.clerkUserId === uid)?.username ?? "Someone";
+  void notifyTurn({
+    roomId: ctx.roomId,
+    roomName: ctx.room.name,
+    phase: s.phase,
+    round: s.currentRound,
+    actorId: actor?.clerkUserId,
+    turnKey: `${s.currentRound}:${s.phase}:${s.currentTurnSeat}:${s.currentTrick.length}:${Object.values(s.tricksCollected).reduce((a, b) => a + b, 0)}`,
+    challengedIds: pendingChallenges(s).map((c) => ({ targetId: c.targetId, challengerName: nameOf(c.challengerId) })),
+  });
+}
+
+async function finishGame(ctx: Ctx, reason?: string) {
+  ctx.gs.phase = "finished";
+  ctx.gs.turnDeadline = null;
+  ctx.room.status = "finished";
+  await ctx.room.save();
+  await ctx.gs.save();
+  invalidateRoast(ctx.roomId);
+  const mapped = mapGameState(ctx.gs);
+  emitGameState(ctx.roomId, mapped);
+  emitRoomUpdate(ctx.roomId, { status: "finished", ...(reason ? { reason } : {}) });
+  await saveGameHistory(ctx.roomId);
+  forgetRoom(ctx.roomId);
+  await recordFinish(ctx.roomId, reason, ctx.room.currentRound ?? 0);
+  return mapped;
+}
+
+// ---------------------------------------------------------------------------
+// Game steps (no locking; callers hold the room lock)
+// ---------------------------------------------------------------------------
+
+async function stepDeal(ctx: Ctx) {
+  writeState(ctx.gs, deal(engineState(ctx.gs), ctx.players, ctx.room.cardsPerPlayer));
+  schedule(ctx);
+  return commit(ctx);
+}
+
+async function stepBid(ctx: Ctx, userId: string, bid: number) {
+  writeState(ctx.gs, applyBid(engineState(ctx.gs), ctx.players, userId, bid, { challengeMode: !!ctx.room.challengeMode }));
+  if (!isBotId(userId)) countMove(ctx.roomId);
+  if (ctx.gs.phase === "challenge") {
+    ctx.gs.readyPlayers = [];
+    // Nobody here to throw a challenge (all away or bots): go straight to play.
+    if (onlineHumans(ctx).length === 0) return stepStartPlay(ctx);
+    botsMayChallenge(ctx);
+  }
+  schedule(ctx);
+  return commit(ctx);
+}
+
+// ── Challenge window ──
+
+function onlineHumans(ctx: Ctx) {
+  return ctx.docs.filter((d) => d.status === "online");
+}
+
+/** Practice games: a bot sometimes challenges a human who bid more than 0. */
+function botsMayChallenge(ctx: Ctx, rand: () => number = Math.random) {
+  const bots = ctx.players.filter((p) => isBotId(p.clerkUserId));
+  if (!bots.length) return;
+  const targets = onlineHumans(ctx).filter((d) => ((ctx.gs.bids as Record<string, number | null>)[d.clerkUserId] ?? 0) > 0);
+  for (const t of targets) {
+    if (rand() >= BOT_CHALLENGE_CHANCE) continue;
+    const bot = bots[Math.floor(rand() * bots.length)];
+    try {
+      writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, bot.clerkUserId, t.clerkUserId, Date.now()));
+    } catch {
+      // that bot already threw one, or the target is taken
+    }
+  }
+  stretchWindow(ctx);
+}
+
+/** Close the challenge window and play the first card. */
+async function stepStartPlay(ctx: Ctx) {
+  writeState(ctx.gs, startPlay(engineState(ctx.gs), ctx.players));
+  ctx.gs.readyPlayers = [];
+  schedule(ctx);
+  return commit(ctx);
+}
+
+/** Keep the window open long enough for a pending challenge to be answered. */
+function stretchWindow(ctx: Ctx) {
+  const latest = Math.max(0, ...pendingChallenges(engineState(ctx.gs)).map((c) => c.expiresAt + 300));
+  const current = ctx.gs.turnDeadline?.getTime() ?? 0;
+  if (latest > current) ctx.gs.turnDeadline = new Date(latest);
+}
+
+/** Start early once every online player has said they're done and nothing is pending. */
+function everyoneDone(ctx: Ctx) {
+  const ready = new Set(ctx.gs.readyPlayers ?? []);
+  return pendingChallenges(engineState(ctx.gs)).length === 0 && onlineHumans(ctx).every((d) => ready.has(d.clerkUserId));
+}
+
+async function stepPlay(ctx: Ctx, userId: string, card: number) {
+  const out = applyPlay(engineState(ctx.gs), ctx.players, userId, card, ctx.room.totalRounds);
+  writeState(ctx.gs, out.state);
+  if (!isBotId(userId)) countMove(ctx.roomId);
+  if (out.roundResults) {
+    ctx.gs.lastRoundResults = out.roundResults;
+    ctx.gs.markModified("lastRoundResults");
+    await RoundHistory.create({
+      roomId: ctx.roomId,
+      round: out.state.currentRound,
+      playerResults: out.roundResults,
+    });
+  }
+  if (out.gameFinished) return finishGame(ctx);
+  if (out.state.phase === "scoring") {
+    ctx.gs.readyPlayers = [];
+    // Last round's nicknames have had their round; a fresh roast begins.
+    ctx.gs.nicknames = {};
+    ctx.gs.markModified("nicknames");
+  }
+  schedule(ctx);
+  return commit(ctx);
+}
+
+async function stepNextRound(ctx: Ctx) {
+  writeState(ctx.gs, nextRound(engineState(ctx.gs), ctx.players));
+  ctx.gs.readyPlayers = [];
+  ctx.gs.lastRoundResults = [];
+  ctx.gs.markModified("lastRoundResults");
+  ctx.room.currentRound = ctx.gs.currentRound;
+  await ctx.room.save();
+  schedule(ctx);
+  return commit(ctx);
+}
+
+/** Act for whoever is due: the dealer, the bidder, the player, or the round screen. */
+async function autoAct(ctx: Ctx) {
+  const s = engineState(ctx.gs);
+  if (s.phase === "scoring") return stepNextRound(ctx);
+  if (s.phase === "challenge") return stepStartPlay(ctx);
+
+  const actor = currentActor(s, ctx.players);
+  if (!actor) return;
+
+  // An away player who runs out of time is handed to the autopilot until they return.
+  const doc = ctx.docs.find((d) => d.clerkUserId === actor.clerkUserId);
+  if (doc && doc.status === "away") {
+    doc.status = "autopilot";
+    await doc.save();
+    publishPlayers(ctx);
+  }
+
+  if (s.phase === "dealing") return stepDeal(ctx);
+
+  const hand = s.hands[actor.clerkUserId] ?? [];
+  // Analytics: the autopilot covering for a human (bots always play this way).
+  if ((s.phase === "bidding" || s.phase === "playing") && !isBotId(actor.clerkUserId)) countAutoMove(ctx.roomId);
+  if (s.phase === "bidding") {
+    return stepBid(ctx, actor.clerkUserId, chooseBid(hand, ctx.players.length, ctx.room.cardsPerPlayer));
+  }
+  if (s.phase === "playing") {
+    const needed = (s.bids[actor.clerkUserId] ?? 0) - (s.tricksCollected[actor.clerkUserId] ?? 0);
+    return stepPlay(ctx, actor.clerkUserId, choosePlay(hand, s.currentTrick, needed));
+  }
+}
+
+function activeHumans(ctx: Ctx) {
+  return ctx.docs.filter((d) => d.status !== "left");
+}
+
+async function transferHostIfNeeded(ctx: Ctx, now = Date.now()) {
+  const host = ctx.docs.find((d) => d.clerkUserId === ctx.room.creatorId);
+  const hostGone =
+    !host ||
+    host.status === "left" ||
+    (host.status !== "online" && host.awaySince && now - host.awaySince.getTime() >= HOST_HANDOVER_MS);
+  if (!hostGone) return false;
+  const next = ctx.docs.find((d) => d.status === "online");
+  if (!next || next.clerkUserId === ctx.room.creatorId) return false;
+  ctx.room.creatorId = next.clerkUserId;
+  await ctx.room.save();
+  emitRoomUpdate(ctx.roomId, { creator_id: next.clerkUserId });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
 
 async function getRoomPlayersMapped(roomId: string) {
   const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
@@ -42,231 +349,68 @@ async function getRoomPlayersMapped(roomId: string) {
 export async function randomizeSeats(roomId: string) {
   const players = await RoomPlayer.find({ roomId });
   const orders = shuffledSeatOrders(players.length);
-
   await Promise.all(
     players.map((player, index) =>
-      RoomPlayer.updateOne({ _id: player._id }, { seatOrder: orders[index] })
+      RoomPlayer.updateOne(
+        { _id: player._id },
+        { seatOrder: orders[index], status: isBotId(player.clerkUserId) ? "autopilot" : "online", awaySince: null }
+      )
     )
   );
-
   const updated = await getRoomPlayersMapped(roomId);
   emitRoomPlayers(roomId, updated);
   return updated;
 }
 
-export async function startGame(roomId: string, hostUserId: string) {
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error("Room not found");
-  if (room.creatorId !== hostUserId) throw new Error("Only the host can start the game");
-  if (room.status !== "waiting") throw new Error("Game already started");
+export function startGame(roomId: string, hostUserId: string) {
+  return locked(roomId, async () => {
+    const room = await Room.findById(roomId);
+    if (!room) throw new Error("Room not found");
+    if (room.creatorId !== hostUserId) throw new Error("Only the host can start the game");
+    if (room.status !== "waiting") throw new Error("Game already started");
 
-  const playerCount = await RoomPlayer.countDocuments({ roomId });
-  if (playerCount < 2 || playerCount > 10) {
-    throw new Error("Room needs 2–10 players to start");
-  }
+    const playerCount = await RoomPlayer.countDocuments({ roomId });
+    if (playerCount < 2 || playerCount > 10) throw new Error("Room needs 2–10 players to start");
+    if (await GameState.findOne({ roomId })) throw new Error("Game already exists");
 
-  const existing = await GameState.findOne({ roomId });
-  if (existing) throw new Error("Game already exists");
+    await randomizeSeats(roomId);
+    const docs = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+    const players = docs.map((p) => ({ clerkUserId: p.clerkUserId, username: p.username, seatOrder: p.seatOrder }));
+    const s = initialState(players);
 
-  await randomizeSeats(roomId);
-  const players = await getPlayersForRoom(roomId);
-  const dealerSeat = getDealerForRound(1, players.length);
-  const hands: Record<string, number[]> = {};
+    const gs = await GameState.create({ roomId, ...s, readyPlayers: [] });
+    room.status = "playing";
+    room.currentRound = 1;
+    await room.save();
 
-  const initialBids: Record<string, null> = {};
-  const initialTricks: Record<string, number> = {};
-  const initialScores: Record<string, number> = {};
-  players.forEach((p) => {
-    initialBids[p.clerkUserId] = null;
-    initialTricks[p.clerkUserId] = 0;
-    initialScores[p.clerkUserId] = 0;
-  });
-
-  const gs = await GameState.create({
-    roomId,
-    currentRound: 1,
-    dealerSeat,
-    currentTurnSeat: dealerSeat,
-    phase: "dealing",
-    hands,
-    bids: initialBids,
-    bidsRevealed: false,
-    tricksCollected: initialTricks,
-    currentTrick: [],
-    scores: initialScores,
-  });
-
-  room.status = "playing";
-  room.currentRound = 1;
-  await room.save();
-
-  resetGameTimeout(roomId);
-  resetTurnTimeout(roomId);
-
-  const mapped = mapGameState(gs);
-  emitRoomUpdate(roomId, { status: "playing", current_round: 1 });
-  emitGameState(roomId, mapped);
-  return mapped;
-}
-
-export async function shuffleAndDeal(roomId: string, userId: string) {
-  const gs = await GameState.findOne({ roomId });
-  if (!gs) throw new Error("Game not found");
-  if (gs.phase !== "dealing") throw new Error("Not in dealing phase");
-
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error("Room not found");
-
-  const players = await getPlayersForRoom(roomId);
-  const dealer = players.find((p) => p.seatOrder === gs.dealerSeat);
-  if (dealer?.clerkUserId !== userId) throw new Error("Only the dealer can shuffle and deal");
-
-  const deck = generateDeck(players.length * room.cardsPerPlayer);
-  const hands = dealCards(deck, players, room.cardsPerPlayer);
-
-  const firstBidder = getFirstPlayerSeat(gs.dealerSeat, players.length);
-  gs.hands = hands;
-  gs.phase = "bidding";
-  gs.currentTurnSeat = firstBidder;
-  await gs.save();
-
-  resetGameTimeout(roomId);
-  resetTurnTimeout(roomId);
-
-  const mapped = mapGameState(gs);
-  emitGameState(roomId, mapped);
-  return mapped;
-}
-
-export async function submitBid(roomId: string, userId: string, bid: number) {
-  if (!Number.isFinite(bid) || !Number.isInteger(bid) || bid < 0) {
-    throw new Error("Bid must be a non-negative whole number");
-  }
-
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error("Room not found");
-
-  const gs = await GameState.findOne({ roomId });
-  if (!gs) throw new Error("Game not found");
-  if (gs.phase !== "bidding") throw new Error("Not in bidding phase");
-
-  const players = await getPlayersForRoom(roomId);
-  const me = players.find((p) => p.clerkUserId === userId);
-  if (!me) throw new Error("You are not in this game");
-  if (gs.currentTurnSeat !== me.seatOrder) throw new Error("Not your turn to bid");
-
-  const bids = { ...(gs.bids as Record<string, number | null>), [userId]: bid };
-  gs.bids = bids;
-
-  if (allBidsSubmitted(bids, players)) {
-    gs.bidsRevealed = true;
-    gs.phase = "playing";
-    gs.currentTurnSeat = getFirstPlayerSeat(gs.dealerSeat, players.length);
-  } else {
-    const next = getNextBidderSeat(bids, players, me.seatOrder);
-    if (next) gs.currentTurnSeat = next;
-  }
-
-  await gs.save();
-  resetGameTimeout(roomId);
-  resetTurnTimeout(roomId);
-  const mapped = mapGameState(gs);
-  emitGameState(roomId, mapped);
-  return mapped;
-}
-
-export async function playCard(roomId: string, userId: string, card: number) {
-  const gs = await GameState.findOne({ roomId });
-  if (!gs) throw new Error("Game not found");
-  if (gs.phase !== "playing") throw new Error("Not in playing phase");
-
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error("Room not found");
-
-  const players = await getPlayersForRoom(roomId);
-  const me = players.find((p) => p.clerkUserId === userId);
-  if (!me) throw new Error("You are not in this game");
-  if (gs.currentTurnSeat !== me.seatOrder) throw new Error("Not your turn");
-
-  const hands = gs.hands as Record<string, number[]>;
-  const myHand = hands[userId] ?? [];
-  if (!myHand.includes(card)) throw new Error("Card not in your hand");
-
-  const newTrick: TrickCard[] = [
-    ...(gs.currentTrick as TrickCard[]),
-    {
-      clerk_user_id: userId,
-      username: me.username,
-      seat_order: me.seatOrder,
-      card,
-    },
-  ];
-
-  hands[userId] = myHand.filter((c) => c !== card);
-  gs.hands = hands;
-  gs.markModified("hands");
-  gs.currentTrick = newTrick;
-
-  if (allCardsPlayed(newTrick, players.length)) {
-    const winner = determineTrickWinner(newTrick);
-    const points = calculateTrickPoints(newTrick);
-    const tricksCollected = {
-      ...(gs.tricksCollected as Record<string, number>),
-      [winner.clerk_user_id]:
-        ((gs.tricksCollected as Record<string, number>)[winner.clerk_user_id] ?? 0) + points,
-    };
-    gs.tricksCollected = tricksCollected;
-
-    const isLastTrick = hands[userId].length === 0;
-
-    if (isLastTrick) {
-      const bids = gs.bids as Record<string, number | null>;
-      const results = calculateRoundResults(players, bids, tricksCollected);
-      const scores = { ...(gs.scores as Record<string, number>) };
-      results.forEach((r) => {
-        scores[r.clerk_user_id] = (scores[r.clerk_user_id] ?? 0) + r.points_earned;
-      });
-      gs.scores = scores;
-      gs.currentTrick = [];
-
-      await RoundHistory.create({
-        roomId,
-        round: gs.currentRound,
-        playerResults: results,
-      });
-
-      const isLastRound = gs.currentRound >= room.totalRounds;
-      if (isLastRound) {
-        gs.phase = "finished";
-        gs.tricksCollected = tricksCollected;
-        room.status = "finished";
-        await room.save();
-        await gs.save();
-        clearGameTimeout(roomId);
-        await saveGameHistory(roomId);
-      } else {
-        gs.phase = "scoring";
-        gs.tricksCollected = tricksCollected;
-        gs.currentTrick = [];
-        gs.scores = scores;
-      }
-    } else {
-      gs.tricksCollected = tricksCollected;
-      gs.currentTrick = [];
-      gs.currentTurnSeat = winner.seat_order;
-    }
-  } else {
-    gs.currentTurnSeat = getNextSeat(newTrick[newTrick.length - 1].seat_order, players.length);
-  }
-
-  if (gs.phase !== "finished") {
+    const ctx: Ctx = { roomId, room, gs, docs, players };
+    await recordStart(roomId, room, players.map((p) => p.clerkUserId));
+    schedule(ctx);
     await gs.save();
-    resetGameTimeout(roomId);
-    resetTurnTimeout(roomId);
-  }
-  const mapped = mapGameState(gs);
-  emitGameState(roomId, mapped);
-  return mapped;
+
+    const mapped = mapGameState(gs);
+    emitRoomUpdate(roomId, { status: "playing", current_round: 1 });
+    emitGameState(roomId, mapped);
+    return mapped;
+  });
+}
+
+export function shuffleAndDeal(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    if (ctx.gs.phase !== "dealing") throw new Error("Not in dealing phase");
+    const dealer = ctx.players.find((p) => p.seatOrder === ctx.gs.dealerSeat);
+    if (dealer?.clerkUserId !== userId) throw new Error("Only the dealer can shuffle and deal");
+    return stepDeal(ctx);
+  });
+}
+
+export function submitBid(roomId: string, userId: string, bid: number) {
+  return locked(roomId, async () => stepBid(await mustLoad(roomId), userId, bid));
+}
+
+export function playCard(roomId: string, userId: string, card: number) {
+  return locked(roomId, async () => stepPlay(await mustLoad(roomId), userId, card));
 }
 
 export async function getGameState(roomId: string) {
@@ -274,223 +418,266 @@ export async function getGameState(roomId: string) {
   return gs ? mapGameState(gs) : null;
 }
 
-export async function continueToNextRound(roomId: string, userId: string) {
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error("Room not found");
-  if (room.creatorId !== userId) throw new Error("Only the host can start the next round");
+/**
+ * A player tapped "Ready" on the round results. The next round starts when every
+ * connected player is ready, or when the scoring deadline passes.
+ */
+export function markReady(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    if (ctx.gs.phase !== "scoring") throw new Error("Game is not in scoring phase");
+    if (!ctx.players.some((p) => p.clerkUserId === userId)) throw new Error("You are not in this game");
 
-  const gs = await GameState.findOne({ roomId });
-  if (!gs) throw new Error("Game not found");
-  if (gs.phase !== "scoring") throw new Error("Game is not in scoring phase");
+    const ready = new Set(ctx.gs.readyPlayers ?? []);
+    ready.add(userId);
+    ctx.gs.readyPlayers = [...ready];
 
-  const players = await getPlayersForRoom(roomId);
-  
-  const nextRound = gs.currentRound + 1;
-  const newDealerSeat = getDealerForRound(nextRound, players.length);
-
-  const resetBids: Record<string, null> = {};
-  const resetTricks: Record<string, number> = {};
-  players.forEach((p) => {
-    resetBids[p.clerkUserId] = null;
-    resetTricks[p.clerkUserId] = 0;
+    const waitingFor = ctx.docs.filter((d) => d.status === "online" && !ready.has(d.clerkUserId));
+    if (waitingFor.length === 0) return stepNextRound(ctx);
+    return commit(ctx);
   });
-
-  gs.currentRound = nextRound;
-  gs.dealerSeat = newDealerSeat;
-  gs.currentTurnSeat = newDealerSeat;
-  gs.phase = "dealing";
-  gs.hands = {};
-  gs.bids = resetBids;
-  gs.bidsRevealed = false;
-  gs.tricksCollected = resetTricks;
-  gs.currentTrick = [];
-
-  room.currentRound = nextRound;
-  await room.save();
-  await gs.save();
-  resetGameTimeout(roomId);
-  resetTurnTimeout(roomId);
-
-  const mapped = mapGameState(gs);
-  emitGameState(roomId, mapped);
-  return mapped;
 }
 
-export async function removePlayerFromActiveGame(roomId: string, userId: string): Promise<void> {
-  try {
-    const room = await Room.findById(roomId);
-    if (!room || room.status !== "playing") return;
+/** Throw a challenge at another player during the challenge window. */
+export function throwChallenge(roomId: string, userId: string, targetId: string) {
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    // Practice bots can be challenged too; they answer at once.
+    const online = (uid: string) => isBotId(uid) || ctx.docs.find((d) => d.clerkUserId === uid)?.status === "online";
+    const now = Date.now();
+    writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, userId, targetId, now, online));
+    if (isBotId(targetId)) {
+      const accept = Math.random() < BOT_ACCEPT_CHANCE;
+      writeState(ctx.gs, respondChallenge(engineState(ctx.gs), targetId, accept, now));
+      if (!accept) await markChicken(ctx, targetId, userId);
+    }
+    // Throwing a challenge means you're not done yet.
+    ctx.gs.readyPlayers = (ctx.gs.readyPlayers ?? []).filter((u) => u !== userId && u !== targetId);
+    stretchWindow(ctx);
+    return commit(ctx);
+  });
+}
 
-    const gs = await GameState.findOne({ roomId });
-    if (!gs) return;
+/**
+ * Declining a challenge earns the 🐔 nickname for the round, and is counted
+ * (roastStats.<uid>.chicken) for the player's profile stats. The count is a
+ * direct $inc so it can't overwrite roast hits being counted at the same time.
+ */
+async function markChicken(ctx: Ctx, uid: string, by: string) {
+  ctx.gs.nicknames = { ...(ctx.gs.nicknames ?? {}), [uid]: { id: "chicken", by } };
+  ctx.gs.markModified("nicknames");
+  await GameState.updateOne({ roomId: ctx.roomId }, { $inc: { [`roastStats.${uid}.chicken`]: 1 } });
+}
 
-    const target = await RoomPlayer.findOne({ roomId, clerkUserId: userId });
-    if (!target) return;
+/** Accept or decline the challenge thrown at you. Declining earns the 🐔 nickname. */
+export function answerChallenge(roomId: string, userId: string, accept: boolean) {
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    const now = Date.now();
+    const s = respondChallenge(engineState(ctx.gs), userId, accept, now);
+    writeState(ctx.gs, s);
+    if (!accept) {
+      const c = s.challenges!.find((x) => x.targetId === userId && x.status === "declined")!;
+      await markChicken(ctx, userId, c.challengerId);
+    }
+    if (everyoneDone(ctx)) return stepStartPlay(ctx);
+    return commit(ctx);
+  });
+}
 
-    const removedSeat = target.seatOrder;
-    await RoomPlayer.deleteOne({ _id: target._id });
+/** "I'm done": start play early once everyone is done and nothing is pending. */
+export function challengeDone(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    if (ctx.gs.phase !== "challenge") throw new Error("Challenges are closed");
+    if (!ctx.players.some((p) => p.clerkUserId === userId)) throw new Error("You are not in this game");
+    ctx.gs.readyPlayers = [...new Set([...(ctx.gs.readyPlayers ?? []), userId])];
+    if (everyoneDone(ctx)) return stepStartPlay(ctx);
+    return commit(ctx);
+  });
+}
 
-    const remaining = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
+/** Kept for the existing "next round" endpoint: any player can now press it. */
+export const continueToNextRound = markReady;
 
-    // A game can't continue with fewer than 2 players — finish it. The remaining
-    // player (if any) is sent a "finished" state so they leave the table to the
-    // leaderboard, then the game is archived.
-    if (remaining.length <= 1) {
-      gs.phase = "finished";
-      gs.waitingForPlayer = null;
-      await gs.save();
-      cancelPlayerRemoval(roomId, userId);
-      emitGameState(roomId, mapGameState(gs));
-      await saveGameHistory(roomId);
+/** Called by the sweeper when a game's turnDeadline has passed. */
+export function handleDeadline(roomId: string) {
+  return locked(roomId, async () => {
+    const ctx = await load(roomId);
+    if (!ctx) return;
+    const deadline = ctx.gs.turnDeadline;
+    if (!deadline || deadline.getTime() > Date.now()) return; // someone acted in time
+    if (ctx.room.status !== "playing" || ctx.gs.phase === "finished") {
+      ctx.gs.turnDeadline = null;
+      await ctx.gs.save();
+      return;
+    }
+    try {
+      await autoAct(ctx);
+    } catch (err) {
+      // Never leave a table stuck: try again shortly.
+      console.error(`[Autopilot] ${roomId} failed, retrying in 5s:`, err);
+      const fresh = await GameState.findOne({ roomId });
+      if (fresh) {
+        fresh.turnDeadline = new Date(Date.now() + 5000);
+        await fresh.save();
+      }
+    }
+  });
+}
+
+/** Socket dropped (or the app said it is closing). */
+export function setPlayerAway(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await load(roomId);
+    if (!ctx || ctx.room.status !== "playing") return;
+    const doc = ctx.docs.find((d) => d.clerkUserId === userId);
+    if (!doc || doc.status !== "online") return;
+
+    doc.status = "away";
+    doc.awaySince = new Date();
+    await doc.save();
+    publishPlayers(ctx);
+
+    // If it's their move, shorten the wait.
+    const actor = currentActor(engineState(ctx.gs), ctx.players);
+    if (actor?.clerkUserId === userId) {
+      const shorter = new Date(Date.now() + TURN_MS.away);
+      if (!ctx.gs.turnDeadline || ctx.gs.turnDeadline > shorter) ctx.gs.turnDeadline = shorter;
+    }
+    await commit(ctx);
+  });
+}
+
+/** Player reconnected or reopened the game: give them their seat back. */
+export function setPlayerOnline(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await load(roomId);
+    if (!ctx || ctx.room.status !== "playing") return;
+    const doc = ctx.docs.find((d) => d.clerkUserId === userId);
+    if (!doc || doc.status === "online" || doc.status === "left") return;
+
+    doc.status = "online";
+    doc.awaySince = null;
+    await doc.save();
+    publishPlayers(ctx);
+
+    const actor = currentActor(engineState(ctx.gs), ctx.players);
+    if (actor?.clerkUserId === userId) {
+      const fair = new Date(Date.now() + 30_000);
+      if (!ctx.gs.turnDeadline || ctx.gs.turnDeadline < fair) ctx.gs.turnDeadline = fair;
+    }
+    await commit(ctx);
+  });
+}
+
+async function markLeft(ctx: Ctx, userId: string) {
+  const doc = ctx.docs.find((d) => d.clerkUserId === userId);
+  if (!doc) throw new Error("Player not in this game");
+  doc.status = "left";
+  doc.awaySince = doc.awaySince ?? new Date();
+  await doc.save();
+  publishPlayers(ctx);
+
+  if (activeHumans(ctx).length < 2) return finishGame(ctx, "not_enough_players");
+
+  await transferHostIfNeeded(ctx);
+  const actor = currentActor(engineState(ctx.gs), ctx.players);
+  if (actor?.clerkUserId === userId) schedule(ctx);
+  return commit(ctx);
+}
+
+/** Player chose to quit: the autopilot plays their seat; their score is kept. */
+export function leaveGame(roomId: string, userId: string) {
+  return locked(roomId, async () => {
+    const ctx = await load(roomId);
+    if (!ctx || ctx.room.status !== "playing") return;
+    if (!ctx.docs.some((d) => d.clerkUserId === userId)) return;
+    await markLeft(ctx, userId);
+  });
+}
+
+async function requireHost(roomId: string, hostId: string, targetId?: string) {
+  const ctx = await mustLoad(roomId);
+  if (ctx.room.status !== "playing") throw new Error("Game is not running");
+  if (ctx.room.creatorId !== hostId) throw new Error("Only the host can do this");
+  if (targetId !== undefined) {
+    if (targetId === hostId) throw new Error("You can't do this to yourself");
+    if (!ctx.docs.some((d) => d.clerkUserId === targetId)) throw new Error("Player not in this game");
+  }
+  return ctx;
+}
+
+/** Host: let the bot play for someone now instead of waiting. */
+export function hostSetAutopilot(roomId: string, hostId: string, targetId: string) {
+  return locked(roomId, async () => {
+    const ctx = await requireHost(roomId, hostId, targetId);
+    const doc = ctx.docs.find((d) => d.clerkUserId === targetId)!;
+    if (doc.status === "left") return mapGameState(ctx.gs);
+    doc.status = "autopilot";
+    doc.awaySince = doc.awaySince ?? new Date();
+    await doc.save();
+    publishPlayers(ctx);
+    const actor = currentActor(engineState(ctx.gs), ctx.players);
+    if (actor?.clerkUserId === targetId) schedule(ctx);
+    return commit(ctx);
+  });
+}
+
+/** Host: remove someone from the table. The bot finishes their seat. */
+export function hostKick(roomId: string, hostId: string, targetId: string) {
+  return locked(roomId, async () => markLeft(await requireHost(roomId, hostId, targetId), targetId));
+}
+
+/** Host: stop now and save everyone's scores. */
+export function hostEndGame(roomId: string, hostId: string) {
+  return locked(roomId, async () => finishGame(await requireHost(roomId, hostId), "ended_by_host"));
+}
+
+/** Periodic housekeeping: hand over the host role, end abandoned games. */
+export function maintain(roomId: string) {
+  return locked(roomId, async () => {
+    const ctx = await load(roomId);
+    if (!ctx || ctx.room.status !== "playing" || ctx.gs.phase === "finished") return;
+    const now = Date.now();
+
+    const nobodyOnline = ctx.docs.every((d) => d.status !== "online");
+    if (nobodyOnline) {
+      const lastSeen = Math.max(0, ...ctx.docs.map((d) => d.awaySince?.getTime() ?? 0));
+      if (now - lastSeen >= ABANDON_MS) {
+        console.log(`[Maintain] ${roomId}: nobody online for ${ABANDON_MS / 60000} min, ending game.`);
+        await finishGame(ctx, "abandoned");
+      }
       return;
     }
 
-    // Helper: next valid seat in sorted remaining seats after a given seat
-    const sortedSeats = remaining.map((p) => p.seatOrder).sort((a, b) => a - b);
-    const nextSeatAfter = (seat: number) =>
-      sortedSeats.find((s) => s > seat) ?? sortedSeats[0];
+    await transferHostIfNeeded(ctx, now);
+  });
+}
 
-    const remainingPlayers: PlayerInput[] = remaining.map((p) => ({
-      clerkUserId: p.clerkUserId,
-      username: p.username,
-      seatOrder: p.seatOrder,
-    }));
-
-    // Clean GameState maps
-    const hands = { ...(gs.hands as Record<string, number[]>) };
-    const bids = { ...(gs.bids as Record<string, number | null>) };
-    const tricksCollected = { ...(gs.tricksCollected as Record<string, number>) };
-    const scores = { ...(gs.scores as Record<string, number>) };
-
-    delete hands[userId];
-    delete bids[userId];
-    delete tricksCollected[userId];
-    delete scores[userId];
-
-    gs.hands = hands;
-    gs.bids = bids;
-    gs.tricksCollected = tricksCollected;
-    gs.scores = scores;
-    gs.markModified("hands");
-    gs.markModified("bids");
-    gs.markModified("tricksCollected");
-    gs.markModified("scores");
-
-    // currentTrick cleanup: remove their entry, then check if trick is now complete
-    let currentTrick = [...(gs.currentTrick as TrickCard[])];
-    const hadCardInTrick = currentTrick.some((c) => c.clerk_user_id === userId);
-    if (hadCardInTrick) {
-      currentTrick = currentTrick.filter((c) => c.clerk_user_id !== userId);
-      gs.currentTrick = currentTrick;
-
-      if (currentTrick.length > 0 && currentTrick.length === remainingPlayers.length) {
-        const winner = determineTrickWinner(currentTrick);
-        const points = calculateTrickPoints(currentTrick);
-        tricksCollected[winner.clerk_user_id] = (tricksCollected[winner.clerk_user_id] ?? 0) + points;
-        gs.tricksCollected = tricksCollected;
-        gs.markModified("tricksCollected");
-        gs.currentTrick = [];
-        gs.currentTurnSeat = winner.seat_order;
-
-        const isLastTrick = Object.values(hands).every((h) => (h as number[]).length === 0);
-        if (isLastTrick) {
-          const results = calculateRoundResults(remainingPlayers, bids, tricksCollected);
-          const newScores = { ...scores };
-          results.forEach((r) => {
-            newScores[r.clerk_user_id] = (newScores[r.clerk_user_id] ?? 0) + r.points_earned;
-          });
-          gs.scores = newScores;
-          gs.markModified("scores");
-
-          await RoundHistory.create({ roomId, round: gs.currentRound, playerResults: results });
-
-          if (gs.currentRound >= room.totalRounds) {
-            gs.phase = "finished";
-            room.status = "finished";
-            await room.save();
-            gs.waitingForPlayer = null;
-            await gs.save();
-            clearGameTimeout(roomId);
-            await saveGameHistory(roomId);
-            return;
-          } else {
-            gs.phase = "scoring";
-          }
-        }
-      }
-    }
-
-    // Advance turn if it was this player's turn
-    if (gs.currentTurnSeat === removedSeat) {
-      gs.currentTurnSeat = nextSeatAfter(removedSeat);
-    }
-
-    // Advance dealer if this player was the dealer
-    if (gs.dealerSeat === removedSeat) {
-      gs.dealerSeat = nextSeatAfter(removedSeat);
-    }
-
-    // Transfer host if this player was creator and game needs host actions
-    if (room.creatorId === userId && (gs.phase === "scoring" || gs.phase === "dealing")) {
-      room.creatorId = remaining[0].clerkUserId;
-      await room.save();
-    }
-
-    // Bidding phase: check if all remaining players have now bid
-    if (gs.phase === "bidding" && allBidsSubmitted(bids, remainingPlayers)) {
-      gs.bidsRevealed = true;
-      gs.phase = "playing";
-      const dealerIdx = sortedSeats.findIndex((s) => s === gs.dealerSeat);
-      gs.currentTurnSeat = sortedSeats[(dealerIdx + 1) % sortedSeats.length];
-    }
-
-    // Renumber remaining players to a contiguous 1..N so the modular turn math
-    // (getNextSeat / getDealerForRound / getFirstPlayerSeat) stays valid. Without
-    // this, gaps in seat numbers send the turn to a seat nobody occupies and the
-    // game freezes. All seat references set above are still in the OLD numbering,
-    // so remap them through the same map.
-    const seatMap = new Map<number, number>();
-    remaining.forEach((p, idx) => seatMap.set(p.seatOrder, idx + 1));
-
-    await Promise.all(
-      remaining.map((p) => {
-        const ns = seatMap.get(p.seatOrder)!;
-        const update = RoomPlayer.updateOne({ _id: p._id }, { seatOrder: ns });
-        p.seatOrder = ns;
-        return update;
-      })
-    );
-
-    gs.currentTurnSeat = seatMap.get(gs.currentTurnSeat) ?? 1;
-    gs.dealerSeat = seatMap.get(gs.dealerSeat) ?? 1;
-    gs.currentTrick = (gs.currentTrick as TrickCard[]).map((c) => ({
-      ...c,
-      seat_order: seatMap.get(c.seat_order) ?? c.seat_order,
-    }));
-    gs.markModified("currentTrick");
-
-    gs.waitingForPlayer = null;
-    cancelPlayerRemoval(roomId, userId);
-
-    await gs.save();
-    resetGameTimeout(roomId);
-    resetTurnTimeout(roomId);
-
-    const mapped = mapGameState(gs);
-    const mappedPlayers = remaining.map((p) => mapRoomPlayer(p));
-    emitGameState(roomId, mapped);
-    emitRoomPlayers(roomId, mappedPlayers);
-
-    console.log(`[Rejoin] Player ${userId} removed from room ${roomId}.`);
-  } catch (err) {
-    console.error(`[Rejoin] Error removing player ${userId} from room ${roomId}:`, err);
-  }
+/**
+ * After a restart, sockets are gone. Mark connected players as away; they flip
+ * back to online when their app reconnects (join:room).
+ */
+export async function markEveryoneAwayAfterRestart() {
+  const rooms = await Room.find({ status: "playing" }, { _id: 1 });
+  if (!rooms.length) return 0;
+  const roomIds = rooms.map((r) => r._id);
+  // `null` also matches players saved before the status field existed.
+  const res = await RoomPlayer.updateMany(
+    { roomId: { $in: roomIds }, status: { $in: ["online", null] } },
+    { $set: { status: "away", awaySince: new Date() } }
+  );
+  // Games started before deadlines were stored: give them one so the sweeper
+  // picks them up.
+  await GameState.updateMany(
+    { roomId: { $in: roomIds }, phase: { $ne: "finished" }, turnDeadline: null },
+    { $set: { turnDeadline: new Date(Date.now() + TURN_MS.away) } }
+  );
+  return res.modifiedCount;
 }
 
 export async function saveGameHistory(roomId: string) {
-  // The game is over — stop both the inactivity and per-turn timers.
-  clearGameTimeout(roomId);
-  clearTurnTimeout(roomId);
   try {
     const room = await Room.findById(roomId);
     if (!room) return;
@@ -500,27 +687,23 @@ export async function saveGameHistory(roomId: string) {
 
     const players = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
     const roundHistories = await RoundHistory.find({ roomId }).sort({ round: 1 });
+    const scores = gs.scores as Record<string, number>;
 
-    // Map players to final standings
     const finalStandings = players
       .map((p) => ({
         clerkUserId: p.clerkUserId,
         username: p.username,
-        finalScore: gs.scores[p.clerkUserId] ?? 0,
+        finalScore: scores[p.clerkUserId] ?? 0,
         rank: 0,
       }))
       .sort((a, b) => b.finalScore - a.finalScore);
 
-    // Assign ranks
     let currentRank = 1;
     for (let i = 0; i < finalStandings.length; i++) {
-      if (i > 0 && finalStandings[i].finalScore < finalStandings[i - 1].finalScore) {
-        currentRank = i + 1;
-      }
+      if (i > 0 && finalStandings[i].finalScore < finalStandings[i - 1].finalScore) currentRank = i + 1;
       finalStandings[i].rank = currentRank;
     }
 
-    // Compile rounds
     const rounds = roundHistories.map((rh) => ({
       roundNumber: rh.round,
       playerResults: rh.playerResults.map((pr: any) => ({
@@ -529,10 +712,10 @@ export async function saveGameHistory(roomId: string) {
         bid: pr.bid,
         collected: pr.collected,
         pointsEarned: pr.points_earned,
+        ...(pr.duels?.length ? { duels: pr.duels } : {}),
       })),
     }));
 
-    // Create consolidated history
     await GameHistory.create({
       roomId: room._id,
       roomName: room.name,
@@ -541,9 +724,13 @@ export async function saveGameHistory(roomId: string) {
       totalRounds: room.totalRounds,
       players: finalStandings,
       rounds,
+      roastMode: !!room.roastMode,
+      challengeMode: !!room.challengeMode,
+      password: room.password ?? null,
+      roastStats: gs.roastStats ?? {},
     });
 
-    // Cleanup active room documents to stay within free MongoDB storage limits
+    // Remove the live documents to stay within the free MongoDB storage limit.
     await Promise.all([
       RoundHistory.deleteMany({ roomId }),
       GameState.deleteOne({ roomId }),
@@ -551,9 +738,9 @@ export async function saveGameHistory(roomId: string) {
       Room.deleteOne({ _id: roomId }),
     ]);
 
-    console.log(`[GameService] Completed game ${roomId} archived, and active records successfully deleted.`);
+    invalidateRoast(roomId);
+    console.log(`[GameService] Game ${roomId} archived.`);
   } catch (err) {
     console.error(`[GameService] Error saving game history for room ${roomId}:`, err);
   }
 }
-

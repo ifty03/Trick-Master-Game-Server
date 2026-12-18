@@ -25,10 +25,18 @@ const gameHistorySchema = new Schema(
             bid: { type: Number, required: true },
             collected: { type: Number, required: true },
             pointsEarned: { type: Number, required: true },
+            duels: { type: [Schema.Types.Mixed], default: undefined },
           },
         ],
       },
     ],
+    roastMode: { type: Boolean, default: false },
+    challengeMode: { type: Boolean, default: false },
+    // The table's password hash, so a rematch stays private. Never sent out.
+    password: { type: String, default: null, select: false },
+    // The rematch table, once someone starts one (only one per game).
+    rematchRoomId: { type: Schema.Types.ObjectId, default: null },
+    roastStats: { type: Schema.Types.Mixed, default: {} },
   },
   { timestamps: { createdAt: "completedAt", updatedAt: false } }
 );

@@ -1,4 +1,28 @@
-export type GamePhase = "dealing" | "bidding" | "playing" | "scoring" | "finished";
+export type GamePhase = "dealing" | "bidding" | "challenge" | "playing" | "scoring" | "finished";
+
+/**
+ * A challenge (duel): the challenger bets the target will NOT make their bid.
+ * Only accepted challenges affect scoring.
+ */
+export interface Challenge {
+  challengerId: string;
+  targetId: string;
+  status: "pending" | "accepted" | "declined" | "expired";
+  /** ms since epoch */
+  createdAt: number;
+  /** The target must answer before this (ms since epoch). */
+  expiresAt: number;
+}
+
+export interface DuelResult {
+  role: "challenger" | "target";
+  opponentId: string;
+  opponentName: string;
+  /** Did this player win the duel? */
+  won: boolean;
+  /** Points this duel added to (or took from) the normal result. */
+  delta: number;
+}
 
 export interface PlayerInput {
   clerkUserId: string;
@@ -90,22 +114,49 @@ export function calculateTrickPoints(trick: TrickCard[]): number {
   return trick.reduce((sum, card) => sum + card.card, 0);
 }
 
+/**
+ * Round points. Normally you score your bid if you made it, else 0.
+ * Each accepted duel then adds to that (C = challenger, T = target, b = bid):
+ *
+ *   T makes:  T gets 2 × T.b  (+T.b on top)   C loses C.b  (C: 0 if made, −C.b if missed)
+ *   T misses: T gets −T.b     (−T.b)          C gains T.b  (C: C.b + T.b if made, T.b if missed)
+ *
+ * A player in two duels (one sent, one received) gets both adjustments.
+ */
 export function calculateRoundResults(
   players: PlayerInput[],
   bids: Record<string, number | null>,
-  tricksCollected: Record<string, number>
+  tricksCollected: Record<string, number>,
+  challenges: Challenge[] = []
 ) {
-  return players.map((player) => {
-    const bid = bids[player.clerkUserId] ?? 0;
-    const collected = tricksCollected[player.clerkUserId] ?? 0;
-    const pointsEarned = collected >= bid ? bid : 0;
+  const made = (uid: string) => (tricksCollected[uid] ?? 0) >= (bids[uid] ?? 0);
+  const nameOf = (uid: string) => players.find((p) => p.clerkUserId === uid)?.username ?? "Player";
+  const accepted = challenges.filter((c) => c.status === "accepted");
 
+  return players.map((player) => {
+    const uid = player.clerkUserId;
+    const bid = bids[uid] ?? 0;
+    const collected = tricksCollected[uid] ?? 0;
+    const duels: DuelResult[] = [];
+
+    for (const c of accepted) {
+      const tBid = bids[c.targetId] ?? 0;
+      const targetMade = made(c.targetId);
+      if (c.targetId === uid) {
+        duels.push({ role: "target", opponentId: c.challengerId, opponentName: nameOf(c.challengerId), won: targetMade, delta: targetMade ? tBid : -tBid });
+      } else if (c.challengerId === uid) {
+        duels.push({ role: "challenger", opponentId: c.targetId, opponentName: nameOf(c.targetId), won: !targetMade, delta: targetMade ? -bid : tBid });
+      }
+    }
+
+    const base = made(uid) ? bid : 0;
     return {
-      clerk_user_id: player.clerkUserId,
+      clerk_user_id: uid,
       username: player.username,
       bid,
       collected,
-      points_earned: pointsEarned,
+      points_earned: base + duels.reduce((sum, d) => sum + d.delta, 0),
+      ...(duels.length ? { duels } : {}),
     };
   });
 }

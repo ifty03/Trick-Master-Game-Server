@@ -10,6 +10,18 @@ const roomSchema = new Schema(
     currentRound: { type: Number, default: 0 },
     password: { type: String, default: null },
     shortId: { type: String, unique: true, sparse: true, index: true },
+    // Roast moments (slap, punch, nicknames) for whoever misses their bid.
+    roastMode: { type: Boolean, default: false },
+    // Challenge mode: duels after the bids are revealed. Off unless the app asks
+    // for it, so tables made by older app versions (which can't show it) skip it.
+    challengeMode: { type: Boolean, default: false },
+    // Players invited by someone at the table (rematch, recent players): they
+    // can join a private table without typing its password.
+    invitedIds: { type: [String], default: [] },
+    // Practice game against bots (never listed in the lobby).
+    practice: { type: Boolean, default: false },
+    // Set on a rematch table: the game it follows.
+    rematchOf: { type: Schema.Types.ObjectId, default: null },
   },
   { timestamps: true }
 );
