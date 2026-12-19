@@ -69,6 +69,12 @@ async function befriend(x: string, y: string) {
   await call(y, "POST", `/api/friends/requests/${req.id}/accept`);
 }
 
+/** Pushes go out in the background (they never hold up the answer): wait for one. */
+async function pushed(ms = 2000) {
+  const until = Date.now() + ms;
+  while (!sentForTest.length && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+}
+
 describe("friend codes", () => {
   it("gives each player a stable six-character code", async () => {
     const a = await codeOf("u1");
@@ -106,6 +112,7 @@ describe("requests", () => {
     expect((await call("u2", "GET", "/api/friends/requests/count")).body.count).toBe(1);
     expect((await call("u1", "GET", "/api/friends/requests/count")).body.count).toBe(0);
 
+    await pushed();
     expect(sentForTest).toHaveLength(1);
     expect(sentForTest[0].to).toEqual(["ExponentPushToken[tok-u2]"]);
     expect(sentForTest[0].message).toMatchObject({ body: "Player1 wants to be your friend", data: { type: "friend_request" } });
@@ -136,6 +143,7 @@ describe("requests", () => {
     sentForTest.length = 0;
     const r = await call("u2", "POST", `/api/friends/requests/${req.id}/accept`);
     expect(r.body.friend).toMatchObject({ clerk_user_id: "u1" });
+    await pushed();
     expect(sentForTest[0].message).toMatchObject({ body: "Player2 accepted your friend request", data: { type: "friend_accept" } });
 
     const a = (await call("u1", "GET", "/api/friends")).body;

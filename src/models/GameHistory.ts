@@ -32,6 +32,9 @@ const gameHistorySchema = new Schema(
     ],
     roastMode: { type: Boolean, default: false },
     challengeMode: { type: Boolean, default: false },
+    // Table settings a rematch keeps.
+    friendsOnly: { type: Boolean, default: false },
+    allowSpectators: { type: Boolean, default: true },
     // The table's password hash, so a rematch stays private. Never sent out.
     password: { type: String, default: null, select: false },
     // The rematch table, once someone starts one (only one per game).

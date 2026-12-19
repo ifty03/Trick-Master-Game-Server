@@ -86,7 +86,8 @@ export function initSocket(httpServer: HttpServer): Server {
       const roomId = typeof payload === "string" ? payload : payload?.roomId;
       // Watching a room needs no identity; taking a seat back needs the right one.
       const claimed = typeof payload === "string" ? undefined : payload?.userId;
-      const userId = claimed === undefined ? undefined : actingAs(claimed);
+      // A signed-in app is always its own user, even if it didn't say (yet).
+      const userId = claimed === undefined ? (socket.data.authUserId as string | undefined) : actingAs(claimed);
       if (!roomId || typeof roomId !== "string") return;
 
       // A game being played is shown only to its players (spectators come in
@@ -133,8 +134,10 @@ export function initSocket(httpServer: HttpServer): Server {
       emitSpectators(roomId);
     };
 
+    const watchLimit = new RateLimiter(1, 5);
     socket.on("watch:room", async (payload: { roomId?: unknown; userId?: unknown; code?: unknown } | null, fn?: unknown) => {
       const ack = ackOf(fn);
+      if (!watchLimit.take()) return ack({ ok: false, reason: "Too fast" });
       const roomId = typeof payload?.roomId === "string" ? payload.roomId : "";
       // Watching needs a signed-in user (for the rules and the spectator limit).
       const userId = socket.data.authUserId ? actingAs(payload?.userId) : undefined;

@@ -743,6 +743,8 @@ export async function saveGameHistory(roomId: string) {
       rounds,
       roastMode: !!room.roastMode,
       challengeMode: !!room.challengeMode,
+      friendsOnly: !!room.friendsOnly,
+      allowSpectators: room.allowSpectators !== false,
       password: room.password ?? null,
       roastStats: gs.roastStats ?? {},
     });
