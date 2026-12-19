@@ -36,6 +36,8 @@ import { emitGameState, emitRoomPlayers, emitRoomUpdate } from "../socket/index.
 import { missedBid, ROAST_SCORING_MS } from "../lib/roast.js";
 import { invalidateRoast } from "./roastService.js";
 import { forgetRoom, notifyTurn } from "./turnNotify.js";
+import { withdrawInvites } from "./inviteService.js";
+import { rateFinishedGame } from "./ratingService.js";
 import { BOT_ACCEPT_CHANCE, BOT_CHALLENGE_CHANCE, isBotId } from "../lib/bots.js";
 
 // ---------------------------------------------------------------------------
@@ -182,6 +184,11 @@ async function finishGame(ctx: Ctx, reason?: string) {
   emitGameState(ctx.roomId, mapped);
   emitRoomUpdate(ctx.roomId, { status: "finished", ...(reason ? { reason } : {}) });
   await saveGameHistory(ctx.roomId);
+  // Crown Rating: only games played to the end, never practice.
+  if (!reason && !ctx.room.practice) {
+    const leftIds = ctx.docs.filter((d) => d.status === "left").map((d) => d.clerkUserId);
+    await rateFinishedGame(ctx.roomId, leftIds).catch((e) => console.error("[Rating] rate game failed:", e));
+  }
   forgetRoom(ctx.roomId);
   await recordFinish(ctx.roomId, reason, ctx.room.currentRound ?? 0);
   return mapped;
@@ -393,6 +400,7 @@ export function startGame(roomId: string, hostUserId: string) {
     const mapped = mapGameState(gs);
     emitRoomUpdate(roomId, { status: "playing", current_round: 1 });
     emitGameState(roomId, mapped);
+    withdrawInvites(roomId, room.invitedIds, players.map((p) => p.clerkUserId), "started");
     return mapped;
   });
 }

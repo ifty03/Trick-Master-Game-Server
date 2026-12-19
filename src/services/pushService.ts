@@ -8,6 +8,14 @@ export interface PushMessage {
   title: string;
   body: string;
   data?: Record<string, unknown>;
+  /** Buttons on the notification (set up by the app), e.g. "invite": Join / Decline. */
+  categoryId?: string;
+  /** Android channel; "invites" rings louder than ordinary game notices. */
+  channelId?: string;
+  /** iOS: "time-sensitive" breaks through Focus modes. */
+  interruptionLevel?: "active" | "passive" | "time-sensitive";
+  /** Seconds to keep trying to deliver it; after that it is dropped. */
+  ttl?: number;
 }
 
 /** Set to false in tests so nothing leaves the machine. */

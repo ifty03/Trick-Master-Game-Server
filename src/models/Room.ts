@@ -18,6 +18,10 @@ const roomSchema = new Schema(
     // Players invited by someone at the table (rematch, recent players): they
     // can join a private table without typing its password.
     invitedIds: { type: [String], default: [] },
+    // Invited players who said no (shown to the table, so the host knows).
+    declinedIds: { type: [String], default: [] },
+    // Only the host's friends (and invited players) can see and join it.
+    friendsOnly: { type: Boolean, default: false },
     // Practice game against bots (never listed in the lobby).
     practice: { type: Boolean, default: false },
     // Set on a rematch table: the game it follows.
