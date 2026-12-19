@@ -5,6 +5,7 @@ import { Profile } from "../models/Profile.js";
 import { GameHistory } from "../models/GameHistory.js";
 import { generateShortId } from "../lib/gameLogic.js";
 import { emitLobbyUpdate, emitRoomUpdate, emitToRoom, emitToUser } from "../socket/index.js";
+import { spectatorIds } from "./watchService.js";
 import { sendPush } from "./pushService.js";
 import { BOT_NAMES, BOT_PREFIX, isBotId, MAX_BOTS } from "../lib/bots.js";
 import * as gameService from "./gameService.js";
@@ -200,6 +201,11 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
   if (existing && existing.status === "waiting") return { room: existing, created: false };
 
   const others = h.players.map((p) => p.clerkUserId).filter((u) => u !== userId);
+  // People who watched the game get a seat offer too (no password needed),
+  // unless they or a player blocked the other.
+  const watched = spectatorIds(oldRoomId).filter((id) => id !== userId && !others.includes(id));
+  const watchBlocked = watched.length ? await whoBlocked(userId, watched) : new Set<string>();
+  const watchers = watched.filter((id) => !watchBlocked.has(id));
   const { room } = await createRoom({
     name: h.roomName,
     creatorId: userId,
@@ -209,7 +215,7 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
     passwordHash: (h as unknown as { password?: string | null }).password ?? null,
     roastMode: !!h.roastMode,
     challengeMode: !!(h as unknown as { challengeMode?: boolean }).challengeMode,
-    invitedIds: others,
+    invitedIds: [...others, ...watchers],
     rematchOf: h.roomId,
   });
 

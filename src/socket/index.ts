@@ -12,8 +12,14 @@ import { setPresenceCheck } from "../services/turnNotify.js";
 import { userIdFromToken } from "../lib/verifyToken.js";
 import { setOnlineLookup, type Online } from "../services/friendService.js";
 import { Profile } from "../models/Profile.js";
+import { Room } from "../models/Room.js";
+import { addWatcher, checkWatch, removeWatcher, spectatorCount, WatchError } from "../services/watchService.js";
 
-type Ack = (res: { ok: boolean; reason?: string }) => void;
+/** Spectator reactions: a few a minute at most per phone. */
+const REACTIONS_PER_SECOND = 0.4;
+const REACTION_BURST = 3;
+
+type Ack = (res: { ok: boolean; reason?: string; code?: string; spectators?: number }) => void;
 const ackOf = (fn: unknown): Ack => (typeof fn === "function" ? (fn as Ack) : () => {});
 
 let io: Server | null = null;
@@ -83,6 +89,19 @@ export function initSocket(httpServer: HttpServer): Server {
       const userId = claimed === undefined ? undefined : actingAs(claimed);
       if (!roomId || typeof roomId !== "string") return;
 
+      // A game being played is shown only to its players (spectators come in
+      // through watch:room, which checks who may watch).
+      try {
+        const room = await Room.findById(roomId).select("status").lean().catch(() => null);
+        if (room?.status === "playing" && !(userId && (await RoomPlayer.exists({ roomId, clerkUserId: userId })))) {
+          socket.emit("watch:required", { room_id: roomId });
+          return;
+        }
+      } catch {
+        // fall through: an unreadable room just has nothing to show
+      }
+
+      stopWatching();
       socket.data.roomId = roomId;
       if (userId) socket.data.userId = userId;
       socket.join(`room:${roomId}`);
@@ -92,12 +111,76 @@ export function initSocket(httpServer: HttpServer): Server {
         if (userId) await setPlayerOnline(roomId, userId);
         const gs = await GameState.findOne({ roomId });
         if (gs) socket.emit("game:state", viewFor(mapGameState(gs), socket.data.userId));
+        // Who is watching, for the eye on the table.
+        if (spectatorCount(roomId)) socket.emit("spectators", { room_id: roomId, count: spectatorCount(roomId) });
       } catch {
         // non-critical — client will fetch state via REST if needed
       }
     });
 
+    // ── Spectators ───────────────────────────────────────────────────────
+    // A spectator is in the room's channel without a seat: socket.data.userId
+    // stays unset, so they get no hand and can't play, emote or roast.
+    const stopWatching = () => {
+      const roomId = socket.data.watching as string | undefined;
+      const watcher = socket.data.watcherId as string | undefined;
+      if (!roomId || !watcher) return;
+      socket.data.watching = undefined;
+      socket.data.watcherId = undefined;
+      socket.leave(`room:${roomId}`);
+      if (socket.data.roomId === roomId) socket.data.roomId = undefined;
+      removeWatcher(roomId, watcher);
+      emitSpectators(roomId);
+    };
+
+    socket.on("watch:room", async (payload: { roomId?: unknown; userId?: unknown; code?: unknown } | null, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const roomId = typeof payload?.roomId === "string" ? payload.roomId : "";
+      // Watching needs a signed-in user (for the rules and the spectator limit).
+      const userId = socket.data.authUserId ? actingAs(payload?.userId) : undefined;
+      if (!userId) return ack({ ok: false, code: "private", reason: "Sign in to watch games." });
+      try {
+        await checkWatch(roomId, userId, payload?.code);
+        if (socket.data.watching !== roomId) {
+          stopWatching();
+          if (socket.data.roomId) socket.leave(`room:${socket.data.roomId}`);
+          socket.data.userId = undefined;
+          socket.data.roomId = roomId;
+          socket.data.watching = roomId;
+          socket.data.watcherId = userId;
+          const name = await Profile.findOne({ clerkUserId: userId }).select("username").lean();
+          socket.data.watcherName = (name as { username?: string } | null)?.username ?? "Someone";
+          socket.join(`room:${roomId}`);
+          addWatcher(roomId, userId);
+          emitSpectators(roomId);
+        }
+        const gs = await GameState.findOne({ roomId });
+        if (gs) socket.emit("game:state", viewFor(mapGameState(gs), undefined));
+        ack({ ok: true, spectators: spectatorCount(roomId) });
+      } catch (err) {
+        if (err instanceof WatchError) return ack({ ok: false, code: err.code, reason: err.message });
+        console.error("[Socket] watch:room error:", err);
+        ack({ ok: false, reason: "Server error" });
+      }
+    });
+
+    socket.on("watch:leave", () => stopWatching());
+
+    // Spectators cheer: an emote that floats up on everyone's screen.
+    const reactLimit = new RateLimiter(REACTIONS_PER_SECOND, REACTION_BURST);
+    socket.on("watch:react", (payload: unknown, fn?: unknown) => {
+      const ack = ackOf(fn);
+      const roomId = socket.data.watching as string | undefined;
+      if (!roomId) return ack({ ok: false, reason: "Not watching" });
+      const emote = (payload as { emote?: unknown } | null)?.emote;
+      if (!isEmoteId(emote)) return ack({ ok: false, reason: "Unknown emote" });
+      if (!reactLimit.take()) return ack({ ok: false, reason: "Too fast" });
+      socket.to(`room:${roomId}`).emit("watch:react", { emote, name: socket.data.watcherName ?? "Someone" });
+      ack({ ok: true });
+    });
+
     socket.on("leave:room", (roomId: string) => {
+      if (roomId && socket.data.watching === roomId) return stopWatching();
       if (roomId) socket.leave(`room:${roomId}`);
       // Intentional leave — don't treat the upcoming disconnect as a drop.
       socket.data.roomId = undefined;
@@ -183,6 +266,7 @@ export function initSocket(httpServer: HttpServer): Server {
     // Connection lost: mark the player away. They get a short grace period on
     // their turn, then the autopilot plays for them until they reconnect.
     socket.on("disconnect", async () => {
+      stopWatching();
       // Last app window closed: remember when, for "Seen 2 h ago".
       const channelUser = socket.data?.userChannel as string | undefined;
       if (channelUser && !io?.sockets.adapter.rooms.get(`user:${channelUser}`)?.size) touchLastSeen(channelUser);
@@ -244,6 +328,28 @@ export async function isOnScreen(roomId: string, userId: string) {
   if (!io) return true;
   const sockets = await io.in(`room:${roomId}`).fetchSockets();
   return sockets.some((s) => s.data?.userId === userId && !s.data?.background);
+}
+
+/** Tell the table how many people are watching. */
+export function emitSpectators(roomId: string) {
+  io?.to(`room:${roomId}`).emit("spectators", { room_id: roomId, count: spectatorCount(roomId) });
+}
+
+/** Send every spectator of a game away (the host turned watching off). */
+export async function endWatching(roomId: string, reason: "host" | "ended") {
+  if (!io) return;
+  const sockets = await io.in(`room:${roomId}`).fetchSockets();
+  for (const s of sockets) {
+    if (s.data?.watching !== roomId) continue;
+    s.emit("watch:ended", { room_id: roomId, reason });
+    s.leave(`room:${roomId}`);
+    const watcher = s.data.watcherId as string | undefined;
+    s.data.watching = undefined;
+    s.data.watcherId = undefined;
+    s.data.roomId = undefined;
+    if (watcher) removeWatcher(roomId, watcher);
+  }
+  emitSpectators(roomId);
 }
 
 export function emitToUser(userId: string, event: string, payload: unknown) {
