@@ -435,8 +435,10 @@ export async function getGameState(roomId: string) {
 export function markReady(roomId: string, userId: string) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
-    if (ctx.gs.phase !== "scoring") throw new Error("Game is not in scoring phase");
     if (!ctx.players.some((p) => p.clerkUserId === userId)) throw new Error("You are not in this game");
+    // Ready came in after the round had already moved on (everyone else was ready,
+    // or the results timer ran out): nothing to do, just send the game as it is now.
+    if (ctx.gs.phase !== "scoring") return mapGameState(ctx.gs);
 
     const ready = new Set(ctx.gs.readyPlayers ?? []);
     ready.add(userId);
