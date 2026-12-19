@@ -2,6 +2,8 @@ import { Router } from "express";
 import mongoose from "mongoose";
 import { requireAuth } from "../middleware/auth.js";
 import * as ratings from "../services/ratingService.js";
+import { Profile } from "../models/Profile.js";
+import { board, BoardError, CATEGORIES, clearBoardCache, SCOPES, type Category, type Scope } from "../services/boardService.js";
 
 const router = Router();
 
@@ -37,6 +39,39 @@ router.get("/game/:roomId", requireAuth, async (req, res) => {
   } catch (e) {
     console.error("game ratings error:", e);
     res.status(500).json({ error: "Failed to load rating changes" });
+  }
+});
+
+// A leaderboard: ?scope=friends|week|all&category=crown|bids|streak|duels|chicken
+router.get("/board", requireAuth, async (req, res) => {
+  try {
+    const scope = String(req.query.scope ?? "friends") as Scope;
+    const category = String(req.query.category ?? "crown") as Category;
+    if (!SCOPES.includes(scope) || !CATEGORIES.includes(category)) {
+      res.status(400).json({ error: "Unknown board" });
+      return;
+    }
+    res.json(await board(req.auth!.userId, scope, category));
+  } catch (e) {
+    if (e instanceof BoardError) {
+      res.status(400).json({ error: e.message });
+      return;
+    }
+    console.error("board error:", e);
+    res.status(500).json({ error: "Failed to load the leaderboard" });
+  }
+});
+
+// Stay off (or come back to) the public boards: { hidden: boolean }.
+router.post("/visibility", requireAuth, async (req, res) => {
+  try {
+    const hidden = (req.body as { hidden?: unknown })?.hidden === true;
+    await Profile.updateOne({ clerkUserId: req.auth!.userId }, { $set: { hideFromRankings: hidden } });
+    clearBoardCache();
+    res.json({ hidden });
+  } catch (e) {
+    console.error("visibility error:", e);
+    res.status(500).json({ error: "Failed to save" });
   }
 });
 

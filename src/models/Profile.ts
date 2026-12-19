@@ -14,6 +14,8 @@ const profileSchema = new Schema(
     friendCode: { type: String, default: undefined },
     // Last time the app was open, for "Seen 2 h ago" on friends lists.
     lastSeenAt: { type: Date, default: null },
+    // Stay off the public leaderboards (This week, All players). Friends still see you.
+    hideFromRankings: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

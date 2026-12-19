@@ -140,12 +140,14 @@ function card(r: { rating: number; games: number; peak?: number } | null | undef
 /** Your rating, place among settled players, and recent changes. */
 export async function mine(userId: string) {
   const r = await Rating.findOne({ clerkUserId: userId }).lean();
+  const hidden = !!(await Profile.findOne({ clerkUserId: userId }).select("hideFromRankings").lean())?.hideFromRankings;
   const c = card(r);
   const place = c.provisional ? null : (await Rating.countDocuments({ games: { $gte: PROVISIONAL_GAMES }, rating: { $gt: c.rating } })) + 1;
   const players = await Rating.countDocuments({ games: { $gte: PROVISIONAL_GAMES } });
   const recent = await RatingEvent.find({ clerkUserId: userId }).sort({ at: -1 }).limit(10).select("gameId delta after rank at").lean();
   return {
     ...c,
+    hidden,
     place,
     players,
     recent: recent.map((e) => ({ game_id: e.gameId, delta: e.delta, rating: e.after, rank: e.rank, at: new Date(e.at).toISOString() })),
