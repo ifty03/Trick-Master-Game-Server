@@ -13,6 +13,7 @@ import * as svc from "../src/services/gameService.js";
 import { createPractice, recentPlayers, rematch } from "../src/services/roomService.js";
 import { sweepOnce } from "../src/lib/sweeper.js";
 import { isBotId } from "../src/lib/bots.js";
+import { Rating } from "../src/models/Rating.js";
 
 let mongo: MongoMemoryServer;
 
@@ -80,6 +81,7 @@ describe("practice vs bots", () => {
     const h = (await GameHistory.findOne({ roomId }).lean())!;
     expect(h.players).toHaveLength(4);
     expect(await recentPlayers("me")).toEqual([]); // bots aren't "people you played with"
+    expect(await Rating.countDocuments({})).toBe(0); // practice is never rated
   }, 60_000);
 
   it("caps the bots at five and needs at least one", async () => {

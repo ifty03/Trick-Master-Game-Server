@@ -1,4 +1,5 @@
 import http from "http";
+import { backfill } from "./services/ratingService.js";
 import app from "./app.js";
 import { config } from "./config.js";
 import { connectDb } from "./db.js";
@@ -23,6 +24,11 @@ async function main() {
   } catch (err) {
     console.error("[Startup] Error marking players away:", err);
   }
+
+  // Crown Rating: rate past games once (later runs find nothing new and stop quickly).
+  backfill()
+    .then((n) => n && console.log(`[Startup] Rated ${n} past game(s).`))
+    .catch((err) => console.error("[Startup] Rating back-fill failed:", err));
 
   const server = http.createServer(app);
   initSocket(server);

@@ -9,6 +9,7 @@ import { sendPush } from "./pushService.js";
 import { BOT_NAMES, BOT_PREFIX, isBotId, MAX_BOTS } from "../lib/bots.js";
 import * as gameService from "./gameService.js";
 import { blockedBy, whoBlocked } from "./safetyService.js";
+import { INVITE_TTL_MS, withdrawInvites } from "./inviteService.js";
 
 /** A waiting table nobody starts is removed after this long. */
 export const WAITING_ROOM_TTL_MS = 10 * 60 * 1000;
@@ -27,6 +28,7 @@ export interface NewRoom {
   invitedIds?: string[];
   rematchOf?: unknown;
   practice?: boolean;
+  friendsOnly?: boolean;
 }
 
 async function freeShortId() {
@@ -53,6 +55,7 @@ export async function createRoom(o: NewRoom) {
     invitedIds: (o.invitedIds ?? []).slice(0, MAX_INVITED),
     rematchOf: o.rematchOf ?? null,
     practice: !!o.practice,
+    friendsOnly: !!o.friendsOnly,
   });
   const profile = await Profile.findOne({ clerkUserId: o.creatorId });
   const player = await RoomPlayer.create({
@@ -74,7 +77,9 @@ function scheduleIdleDelete(roomId: string) {
     try {
       const current = await Room.findById(roomId);
       if (current && current.status === "waiting") {
+        const seated = (await RoomPlayer.find({ roomId }).select("clerkUserId").lean()).map((p) => p.clerkUserId);
         await Room.deleteOne({ _id: roomId });
+        withdrawInvites(roomId, current.invitedIds, seated, "closed");
         await RoomPlayer.deleteMany({ roomId });
         emitRoomUpdate(roomId, { status: "deleted" });
         emitLobbyUpdate();
@@ -94,6 +99,9 @@ export interface InviteNote {
   from_id: string;
   from_name: string;
   rematch?: boolean;
+  friends_only?: boolean;
+  /** When the invite lapses (the table closes if nobody starts it). */
+  expires_at?: string;
 }
 
 /** Tell invited players: live on their personal channel, and by push if they have it. */
@@ -102,7 +110,12 @@ export async function notifyInvited(userIds: string[], note: InviteNote) {
   await sendPush(userIds, {
     title: note.rematch ? "Rematch!" : "You're invited",
     body: note.rematch ? `${note.from_name} wants a rematch at ${note.room_name}` : `${note.from_name} invited you to ${note.room_name}`,
-    data: { type: "invite", room_id: note.room_id },
+    data: { type: "invite", room_id: note.room_id, expires_at: note.expires_at ?? null },
+    categoryId: "invite",
+    channelId: "invites",
+    interruptionLevel: "time-sensitive",
+    // Never deliver an invite after it has lapsed.
+    ttl: note.expires_at ? Math.max(30, Math.round((Date.parse(note.expires_at) - Date.now()) / 1000)) : INVITE_TTL_MS / 1000,
   }).catch((err) => console.error("[Push] invite failed:", err));
 }
 
@@ -118,15 +131,44 @@ export async function invite(roomId: string, fromId: string, userIds: string[]) 
   // Players who blocked you get no invite (and aren't told why).
   const blockers = await whoBlocked(fromId, ids);
   const reach = ids.filter((id) => !blockers.has(id));
-  await Room.updateOne({ _id: roomId }, { $addToSet: { invitedIds: { $each: ids } } });
+  // Asking again clears an earlier "no".
+  await Room.updateOne({ _id: roomId }, { $addToSet: { invitedIds: { $each: ids } }, $pull: { declinedIds: { $in: ids } } });
+  emitToRoom(roomId, "invites", {});
   if (reach.length) await notifyInvited(reach, {
     room_id: roomId,
     room_name: room.name,
     short_id: room.shortId ?? null,
     from_id: fromId,
     from_name: me.username,
+    friends_only: !!room.friendsOnly,
+    expires_at: inviteExpiry(room),
   });
   return ids;
+}
+
+/** When invites to this waiting table lapse. */
+export function inviteExpiry(room: { createdAt?: Date | null }) {
+  const born = room.createdAt ? new Date(room.createdAt).getTime() : Date.now();
+  return new Date(born + WAITING_ROOM_TTL_MS).toISOString();
+}
+
+/** An invited player says no: the table is told so the host isn't left waiting. */
+export async function declineInvite(roomId: string, userId: string) {
+  const room = await Room.findOneAndUpdate(
+    { _id: roomId, status: "waiting", invitedIds: userId },
+    { $pull: { invitedIds: userId }, $addToSet: { declinedIds: userId } },
+    { new: true },
+  );
+  if (!room) return false; // already started, closed, or never invited: nothing to do
+  const name = (await Profile.findOne({ clerkUserId: userId }).select("username").lean())?.username ?? "A player";
+  emitToRoom(roomId, "invites", { declined: { user_id: userId, username: name } });
+  return true;
+}
+
+/** Who has been invited to a table and who said no (for the people sitting at it). */
+export async function inviteStatus(roomId: string) {
+  const room = await Room.findById(roomId).select("invitedIds declinedIds").lean();
+  return { invited: room?.invitedIds ?? [], declined: room?.declinedIds ?? [] };
 }
 
 /**
@@ -194,6 +236,7 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
     from_id: userId,
     from_name: username,
     rematch: true,
+    expires_at: inviteExpiry(room),
   };
   // Players still on the leaderboard are in the old game's channel.
   emitToRoom(oldRoomId, "rematch", note);

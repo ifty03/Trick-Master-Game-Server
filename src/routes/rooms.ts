@@ -16,6 +16,7 @@ import { withRoomLock } from "../lib/roomLock.js";
 import { rateLimit } from "../lib/rateLimit.js";
 import { blockedBy } from "../services/safetyService.js";
 import { isStale } from "../lib/deadlines.js";
+import { areFriends, friendIds } from "../services/friendService.js";
 
 const createLimit = rateLimit("create", 20, 10 * 60_000);
 const joinLimit = rateLimit("join", 30, 60_000); // also slows down password guessing
@@ -66,9 +67,15 @@ router.get("/", requireAuth, async (req, res) => {
     }
 
     const status = (req.query.status as string) || "waiting";
-    // Tables hosted by players you blocked are hidden.
-    const blocked = await blockedBy(req.auth!.userId);
-    const rooms = await Room.find({ status: String(status), ...(blocked.length ? { creatorId: { $nin: blocked } } : {}) })
+    // Tables hosted by players you blocked are hidden. Friends-only tables show
+    // only to the host's friends and to players they invited.
+    const me = req.auth!.userId;
+    const [blocked, friends] = await Promise.all([blockedBy(me), friendIds(me)]);
+    const rooms = await Room.find({
+      status: String(status),
+      ...(blocked.length ? { creatorId: { $nin: blocked } } : {}),
+      $or: [{ friendsOnly: { $ne: true } }, { creatorId: { $in: [me, ...friends] } }, { invitedIds: me }],
+    })
       .sort({ createdAt: -1 })
       .limit(20);
     res.json(rooms.map((r) => mapRoom(r)));
@@ -95,14 +102,16 @@ router.get("/search/:shortId", requireAuth, async (req, res) => {
 
 router.post("/", requireAuth, createLimit, async (req, res) => {
   try {
-    const { name, cards_per_player, total_rounds, password, roast_mode, challenge_mode } = req.body as {
+    const { name, cards_per_player, total_rounds, password, roast_mode, challenge_mode, friends_only } = req.body as {
       name?: string;
       cards_per_player?: number;
       total_rounds?: number;
       password?: string | null;
       roast_mode?: boolean;
       challenge_mode?: boolean;
+      friends_only?: boolean;
     };
+    const friendsOnly = friends_only === true;
 
     const roomName = cleanName(name, ROOM_NAME_MAX);
     if (!roomName) {
@@ -127,7 +136,9 @@ router.post("/", requireAuth, createLimit, async (req, res) => {
       username: await seatName(req.auth!.userId, (req.body as { username?: string }).username),
       cardsPerPlayer,
       totalRounds,
-      passwordHash: password?.trim() ? await bcrypt.hash(password.trim(), 10) : null,
+      // A friends-only table needs no password: being a friend (or invited) is the key.
+      passwordHash: !friendsOnly && password?.trim() ? await bcrypt.hash(password.trim(), 10) : null,
+      friendsOnly,
       // Roast moments are for friends: on by default only for private tables.
       // Off unless the host turns it on.
       roastMode: roast_mode === true,
@@ -201,9 +212,12 @@ router.get("/:id", requireAuth, async (req, res) => {
 
     const players = await RoomPlayer.find({ roomId: room._id }).sort({ seatOrder: 1 });
     const gameState = await gameService.getGameState(String(room._id));
+    // Who was invited and who said no: only for the people at the table.
+    const seated = players.some((p) => p.clerkUserId === req.auth!.userId);
 
     res.json({
       room: mapRoom(room),
+      invites: seated && room.status === "waiting" ? { invited: room.invitedIds ?? [], declined: room.declinedIds ?? [] } : undefined,
       players: players.map((p) => mapRoomPlayer(p)),
       // Only your own hand; someone not at the table sees no hands.
       game_state: gameState ? viewFor(gameState, req.auth!.userId) : null,
@@ -231,6 +245,21 @@ router.post("/:id/invite", requireAuth, inviteLimit, async (req, res) => {
     res.json({ invited });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to invite" });
+  }
+});
+
+// An invited player says no (from the invite banner or the notification).
+router.post("/:id/invite/decline", requireAuth, async (req, res) => {
+  try {
+    const roomId = req.params.id as string;
+    if (!mongoose.isValidObjectId(roomId)) {
+      res.status(400).json({ error: "Invalid room id" });
+      return;
+    }
+    res.json({ ok: await roomService.declineInvite(roomId, req.auth!.userId) });
+  } catch (e) {
+    console.error("decline invite error:", e);
+    res.status(500).json({ error: "Failed to decline" });
   }
 });
 
@@ -308,6 +337,11 @@ async function joinRoom(req: any, res: any, roomId: string) {
   const { username, password } = req.body as { username?: string; password?: string };
   // Invited players (rematch, invites) skip the password.
   const invited = (room.invitedIds ?? []).includes(req.auth!.userId);
+  const alreadySeated = await RoomPlayer.exists({ roomId: room._id, clerkUserId: req.auth!.userId });
+  if (room.friendsOnly && !invited && !alreadySeated && room.creatorId !== req.auth!.userId && !(await areFriends(req.auth!.userId, room.creatorId))) {
+    res.status(403).json({ error: "This table is only for the host's friends. Ask them to invite you." });
+    return;
+  }
   if (room.password && !invited) {
     const valid = password ? await bcrypt.compare(password, room.password) : false;
     if (!valid) {

@@ -7,6 +7,7 @@ import adminRouter from "./admin.js";
 import reportsRouter from "./reports.js";
 import clientErrorsRouter from "./clientErrors.js";
 import friendsRouter from "./friends.js";
+import ratingsRouter from "./ratings.js";
 
 const router = Router();
 
@@ -22,5 +23,6 @@ router.use("/admin", adminRouter);
 router.use("/reports", reportsRouter);
 router.use("/client-errors", clientErrorsRouter);
 router.use("/friends", friendsRouter);
+router.use("/ratings", ratingsRouter);
 
 export default router;
