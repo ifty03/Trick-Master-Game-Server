@@ -1,6 +1,7 @@
 // Report and block: what Apple and Google ask for when players can see names
 // and tables made by strangers.
 import { Profile } from "../models/Profile.js";
+import { forgetPair } from "./friendService.js";
 import { Report } from "../models/Report.js";
 import { Room } from "../models/Room.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
@@ -56,6 +57,8 @@ export async function block(userId: string, targetId: unknown) {
     { $addToSet: { blockedIds: targetId } }
   );
   if (!r.matchedCount) throw new Error("Your block list is full");
+  // Blocking someone also ends any friendship or request between you.
+  await forgetPair(userId, targetId);
 }
 
 export async function unblock(userId: string, targetId: string) {
