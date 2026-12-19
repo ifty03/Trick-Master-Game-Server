@@ -15,6 +15,7 @@ import { cleanName, isOffensive, ROOM_NAME_MAX, seatName } from "../lib/names.js
 import { withRoomLock } from "../lib/roomLock.js";
 import { rateLimit } from "../lib/rateLimit.js";
 import { blockedBy } from "../services/safetyService.js";
+import { isStale } from "../lib/deadlines.js";
 
 const createLimit = rateLimit("create", 20, 10 * 60_000);
 const joinLimit = rateLimit("join", 30, 60_000); // also slows down password guessing
@@ -39,7 +40,21 @@ router.get("/", requireAuth, async (req, res) => {
       });
       if (!myPlayers.length) { res.json([]); return; }
       const roomIds = myPlayers.map((p) => p.roomId);
-      const activeRooms = await Room.find({ _id: { $in: roomIds }, status: "playing" });
+      const playing = await Room.find({ _id: { $in: roomIds }, status: "playing" });
+      // Only games still going: a state that isn't finished and has moved in the
+      // last 30 minutes. Older ones are closed now instead of offered to resume.
+      const states = await GameState.find({ roomId: { $in: playing.map((r) => r._id) } }, { roomId: 1, phase: 1, updatedAt: 1 }).lean();
+      const live = new Set<string>();
+      for (const g of states) {
+        const roomId = String(g.roomId);
+        if (g.phase === "finished") continue;
+        if (isStale(g.updatedAt)) {
+          gameService.maintain(roomId).catch((e) => console.error("close stale game error:", e));
+          continue;
+        }
+        live.add(roomId);
+      }
+      const activeRooms = playing.filter((r) => live.has(String(r._id)));
       const result = activeRooms
         .map((room) => {
           const player = myPlayers.find((p) => String(p.roomId) === String(room._id));
@@ -114,7 +129,8 @@ router.post("/", requireAuth, createLimit, async (req, res) => {
       totalRounds,
       passwordHash: password?.trim() ? await bcrypt.hash(password.trim(), 10) : null,
       // Roast moments are for friends: on by default only for private tables.
-      roastMode: typeof roast_mode === "boolean" ? roast_mode : !!password?.trim(),
+      // Off unless the host turns it on.
+      roastMode: roast_mode === true,
       challengeMode: challenge_mode === true,
     });
 
@@ -235,7 +251,7 @@ router.post("/practice", requireAuth, createLimit, async (req, res) => {
       bots: intIn(b.bots, 1, 5, 3),
       cardsPerPlayer: intIn(b.cards_per_player, 10, 15, 10),
       totalRounds: intIn(b.total_rounds, 1, 10, 3),
-      roastMode: b.roast_mode !== false,
+      roastMode: b.roast_mode === true,
       challengeMode: b.challenge_mode !== false,
     });
     res.status(201).json({ room: mapRoom(room), game_state: gameState ? viewFor(gameState, req.auth!.userId) : null });

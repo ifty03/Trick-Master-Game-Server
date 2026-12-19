@@ -227,3 +227,25 @@ describe("crash reports", () => {
     expect(saved?.userId).toBeNull();
   });
 });
+
+describe("old games are not offered to resume", () => {
+  it("lists a live game, then hides and closes it after 30 minutes without a move", async () => {
+    const { GameState } = await import("../src/models/GameState.js");
+    const { Room } = await import("../src/models/Room.js");
+    const { roomId } = await startedGame();
+
+    const live = await call("u1", "GET", "/api/rooms?active=true");
+    expect(live.body.map((r: any) => r.room.id)).toContain(roomId);
+
+    // Pretend the last move was 31 minutes ago (the server slept through it).
+    await GameState.collection.updateOne({ roomId: new mongoose.Types.ObjectId(roomId) }, { $set: { updatedAt: new Date(Date.now() - 31 * 60_000) } });
+
+    const stale = await call("u1", "GET", "/api/rooms?active=true");
+    expect(stale.body.map((r: any) => r.room.id)).not.toContain(roomId);
+
+    // The listing also closes it.
+    await new Promise((r) => setTimeout(r, 300));
+    // Closed: saved to history, so the room is removed (or at least not playing).
+    expect((await Room.findById(roomId))?.status ?? "closed").not.toBe("playing");
+  });
+});

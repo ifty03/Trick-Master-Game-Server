@@ -25,6 +25,18 @@ export const HOST_HANDOVER_MS = 20_000;
 /** Nobody online for this long → end the game and save the scores. */
 export const ABANDON_MS = 5 * 60_000;
 
+/**
+ * No move at all for this long → the game is over, whoever is online. Turns have
+ * deadlines, so a live game never goes this long; this catches games left behind
+ * while the server was asleep or restarting. Such games are never offered to resume.
+ */
+export const STALE_GAME_MS = 30 * 60_000;
+
+/** True when a game's state hasn't changed for STALE_GAME_MS. */
+export function isStale(updatedAt: Date | undefined | null, now = Date.now()): boolean {
+  return !updatedAt || now - new Date(updatedAt).getTime() >= STALE_GAME_MS;
+}
+
 export function isBot(status: PlayerStatus | undefined): boolean {
   return status === "autopilot" || status === "left";
 }
