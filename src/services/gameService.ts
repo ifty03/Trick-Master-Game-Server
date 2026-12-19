@@ -22,6 +22,8 @@ import { chooseBid, choosePlay } from "../lib/autopilot.js";
 import { countAutoMove, countMove, recordFinish, recordStart } from "./analytics.js";
 import {
   ABANDON_MS,
+  STALE_GAME_MS,
+  isStale,
   HOST_HANDOVER_MS,
   TURN_MS,
   deadlineFor,
@@ -640,6 +642,13 @@ export function maintain(roomId: string) {
     const ctx = await load(roomId);
     if (!ctx || ctx.room.status !== "playing" || ctx.gs.phase === "finished") return;
     const now = Date.now();
+
+    const updatedAt = (ctx.gs as unknown as { updatedAt?: Date }).updatedAt;
+    if (isStale(updatedAt, now)) {
+      console.log(`[Maintain] ${roomId}: no move for ${STALE_GAME_MS / 60000} min, ending game.`);
+      await finishGame(ctx, "abandoned");
+      return;
+    }
 
     const nobodyOnline = ctx.docs.every((d) => d.status !== "online");
     if (nobodyOnline) {
