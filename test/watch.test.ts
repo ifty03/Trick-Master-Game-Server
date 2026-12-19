@@ -193,7 +193,39 @@ describe("live games", () => {
   });
 });
 
+describe("friends' games", () => {
+  it("say whether they can be watched", async () => {
+    const room = await startedGame();
+    const u2 = async () => (await call("u3", "GET", "/api/friends")).body.friends.find((f: any) => f.clerk_user_id === "u2");
+    expect((await u2()).activity).toMatchObject({ kind: "playing", room_id: room.id, watchable: true });
+    await call("u1", "POST", `/api/rooms/${room.id}/spectators`, { allowed: false });
+    expect((await u2()).activity.watchable).toBe(false);
+  });
+});
+
 describe("rematch", () => {
+  it("of a friends-only game stays friends-only, and keeps spectators off", async () => {
+    const room = await Room.create({ name: "Close friends", creatorId: "u1", status: "finished", shortId: "FRND01" });
+    await GameHistory.create({
+      roomId: room._id,
+      roomName: "Close friends",
+      creatorId: "u1",
+      cardsPerPlayer: 5,
+      totalRounds: 1,
+      friendsOnly: true,
+      allowSpectators: false,
+      players: [
+        { clerkUserId: "u1", username: "P1", finalScore: 10, rank: 1 },
+        { clerkUserId: "u2", username: "P2", finalScore: 5, rank: 2 },
+      ],
+    });
+    const { room: next } = await roomService.rematch(String(room._id), "u2", "P2");
+    expect(next.friendsOnly).toBe(true);
+    expect(next.allowSpectators).toBe(false);
+    // Not in a stranger's lobby.
+    expect((await call("u5", "GET", "/api/rooms")).body.some((r: any) => r.id === String(next._id))).toBe(false);
+  });
+
   it("offers spectators a seat (no password needed)", async () => {
     const room = await Room.create({ name: "Done", creatorId: "u1", status: "finished", password: "hash", shortId: "DONE01" });
     await GameHistory.create({

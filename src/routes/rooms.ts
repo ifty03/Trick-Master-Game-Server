@@ -22,6 +22,7 @@ import { areFriends, friendIds } from "../services/friendService.js";
 const createLimit = rateLimit("create", 20, 10 * 60_000);
 const joinLimit = rateLimit("join", 30, 60_000); // also slows down password guessing
 const inviteLimit = rateLimit("invite", 30, 60_000);
+const watchLimit = rateLimit("watch", 60, 60_000);
 
 /** A whole number from the app, clamped to [min, max], or the fallback. */
 function intIn(v: unknown, min: number, max: number, fallback: number) {
@@ -97,7 +98,7 @@ function withCodeFor(room: any, userId: string, seated: boolean) {
 }
 
 // Games you could watch now: friends' games first, then open tables.
-router.get("/live", requireAuth, async (req, res) => {
+router.get("/live", requireAuth, watchLimit, async (req, res) => {
   try {
     res.json({ tables: await liveTables(req.auth!.userId) });
   } catch (e) {
@@ -108,7 +109,7 @@ router.get("/live", requireAuth, async (req, res) => {
 
 // The table as a spectator sees it (no hands), once they're allowed to watch.
 // ?code= is the table code from an invite link (lets you watch a private game).
-router.get("/:id/watch", requireAuth, async (req, res) => {
+router.get("/:id/watch", requireAuth, watchLimit, async (req, res) => {
   try {
     const roomId = req.params.id as string;
     const { room, seats } = await checkWatch(roomId, req.auth!.userId, req.query.code);

@@ -172,6 +172,7 @@ export async function accept(me: string, requestId: string) {
   }
   const them = other(f, me);
   if ((await friendsCount(me)) >= MAX_FRIENDS) throw new FriendError(`You can have up to ${MAX_FRIENDS} friends`, 409);
+  if ((await friendsCount(them)) >= MAX_FRIENDS) throw new FriendError("Their friends list is full", 409);
   const r = await Friendship.updateOne({ _id: f._id, status: "pending" }, { $set: { status: "accepted", respondedAt: new Date() } });
   if (!r.modifiedCount) throw new FriendError("Request not found", 404);
 
@@ -234,7 +235,7 @@ export async function areFriends(x: string, y: string) {
 }
 
 export type Activity =
-  | { kind: "playing"; room_id: string; room_name: string; round: number; total_rounds: number }
+  | { kind: "playing"; room_id: string; room_name: string; round: number; total_rounds: number; watchable: boolean }
   | { kind: "table"; room_id: string; room_name: string };
 
 /** What each of these players is doing at a table right now, if anything. */
@@ -244,7 +245,7 @@ async function activities(ids: string[]): Promise<Map<string, Activity>> {
   const seats = await RoomPlayer.find({ clerkUserId: { $in: ids }, status: { $ne: "left" } }).select("roomId clerkUserId").lean();
   if (!seats.length) return out;
   const rooms = await Room.find({ _id: { $in: seats.map((s) => s.roomId) }, status: { $in: ["waiting", "playing"] } })
-    .select("name status currentRound totalRounds createdAt")
+    .select("name status currentRound totalRounds createdAt practice allowSpectators")
     .lean();
   const states = await GameState.find({ roomId: { $in: rooms.filter((r) => r.status === "playing").map((r) => r._id) } })
     .select("roomId phase updatedAt")
@@ -256,7 +257,15 @@ async function activities(ids: string[]): Promise<Map<string, Activity>> {
     if (!room) continue;
     const id = String(room._id);
     if (room.status === "playing" && liveGame.has(id)) {
-      out.set(s.clerkUserId, { kind: "playing", room_id: id, room_name: room.name, round: room.currentRound ?? 0, total_rounds: room.totalRounds ?? 0 });
+      out.set(s.clerkUserId, {
+        kind: "playing",
+        room_id: id,
+        room_name: room.name,
+        round: room.currentRound ?? 0,
+        total_rounds: room.totalRounds ?? 0,
+        // Practice games and games with spectators turned off can't be watched.
+        watchable: !room.practice && room.allowSpectators !== false,
+      });
     } else if (room.status === "waiting" && now - new Date(room.createdAt as Date).getTime() < TABLE_MAX_AGE_MS && !out.has(s.clerkUserId)) {
       out.set(s.clerkUserId, { kind: "table", room_id: id, room_name: room.name });
     }

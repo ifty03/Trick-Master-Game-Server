@@ -1,11 +1,15 @@
 import { Router } from "express";
 import mongoose from "mongoose";
 import { requireAuth } from "../middleware/auth.js";
+import { rateLimit } from "../lib/rateLimit.js";
 import * as ratings from "../services/ratingService.js";
 import { Profile } from "../models/Profile.js";
 import { board, BoardError, CATEGORIES, clearBoardCache, SCOPES, type Category, type Scope } from "../services/boardService.js";
 
 const router = Router();
+// Changing visibility empties the leaderboard cache: not something to do in a loop.
+const visibilityLimit = rateLimit("rank-visibility", 10, 10 * 60_000);
+const boardLimit = rateLimit("boards", 60, 60_000);
 
 // Your Crown Rating, tier, place and recent changes.
 router.get("/me", requireAuth, async (req, res) => {
@@ -43,7 +47,7 @@ router.get("/game/:roomId", requireAuth, async (req, res) => {
 });
 
 // A leaderboard: ?scope=friends|week|all&category=crown|bids|streak|duels|chicken
-router.get("/board", requireAuth, async (req, res) => {
+router.get("/board", requireAuth, boardLimit, async (req, res) => {
   try {
     const scope = String(req.query.scope ?? "friends") as Scope;
     const category = String(req.query.category ?? "crown") as Category;
@@ -63,7 +67,7 @@ router.get("/board", requireAuth, async (req, res) => {
 });
 
 // Stay off (or come back to) the public boards: { hidden: boolean }.
-router.post("/visibility", requireAuth, async (req, res) => {
+router.post("/visibility", requireAuth, visibilityLimit, async (req, res) => {
   try {
     const hidden = (req.body as { hidden?: unknown })?.hidden === true;
     await Profile.updateOne({ clerkUserId: req.auth!.userId }, { $set: { hideFromRankings: hidden } });

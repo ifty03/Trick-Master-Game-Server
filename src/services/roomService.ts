@@ -30,6 +30,7 @@ export interface NewRoom {
   rematchOf?: unknown;
   practice?: boolean;
   friendsOnly?: boolean;
+  allowSpectators?: boolean;
 }
 
 async function freeShortId() {
@@ -57,6 +58,7 @@ export async function createRoom(o: NewRoom) {
     rematchOf: o.rematchOf ?? null,
     practice: !!o.practice,
     friendsOnly: !!o.friendsOnly,
+    allowSpectators: o.allowSpectators !== false,
   });
   const profile = await Profile.findOne({ clerkUserId: o.creatorId });
   const player = await RoomPlayer.create({
@@ -217,6 +219,9 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
     challengeMode: !!(h as unknown as { challengeMode?: boolean }).challengeMode,
     invitedIds: [...others, ...watchers],
     rematchOf: h.roomId,
+    // A friends-only game's rematch stays friends-only (and keeps the spectator switch).
+    friendsOnly: !!(h as unknown as { friendsOnly?: boolean }).friendsOnly,
+    allowSpectators: (h as unknown as { allowSpectators?: boolean }).allowSpectators !== false,
   });
 
   // Two players can press Rematch at once: the first one to claim the game wins.

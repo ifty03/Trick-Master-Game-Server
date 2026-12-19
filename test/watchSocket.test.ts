@@ -164,6 +164,21 @@ describe("spectators over sockets", () => {
     expect(states).toEqual([]);
   });
 
+  it("never send a signed-in player to watch their own game, even if the app didn't say who it is", async () => {
+    const roomId = await newGame();
+    const p = await open("u1");
+    const refused: unknown[] = [];
+    const states: any[] = [];
+    p.on("watch:required", (e) => refused.push(e));
+    p.on("game:state", (g) => states.push(g));
+    p.emit("join:room", roomId);
+    await wait(150);
+    expect(refused).toEqual([]);
+    expect(states).toHaveLength(1);
+    // It counts as the player: only players can send emotes.
+    expect(await send(p, "emote", { emote: "fire" })).toEqual({ ok: true });
+  });
+
   it("need a signed-in app", async () => {
     const roomId = await newGame();
     const anon = await open();
