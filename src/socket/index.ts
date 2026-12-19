@@ -10,6 +10,8 @@ import { EMOTE_BURST, EMOTES_PER_SECOND, isEmoteId } from "../lib/emotes.js";
 import { RoomPlayer } from "../models/RoomPlayer.js";
 import { setPresenceCheck } from "../services/turnNotify.js";
 import { userIdFromToken } from "../lib/verifyToken.js";
+import { setOnlineLookup, type Online } from "../services/friendService.js";
+import { Profile } from "../models/Profile.js";
 
 type Ack = (res: { ok: boolean; reason?: string }) => void;
 const ackOf = (fn: unknown): Ack => (typeof fn === "function" ? (fn as Ack) : () => {});
@@ -25,6 +27,8 @@ export function initSocket(httpServer: HttpServer): Server {
   });
   // "Your turn" pushes go only to players whose app isn't on screen.
   setPresenceCheck(isOnScreen);
+  // Friends lists show who has the app open right now.
+  setOnlineLookup(onlineUsers);
 
   // Who is this socket? The app sends its sign-in token and protocol version
   // when it connects. Old apps send neither: they still connect unless
@@ -66,7 +70,10 @@ export function initSocket(httpServer: HttpServer): Server {
     // A personal channel for invites.
     socket.on("join:user", (payload: { userId?: unknown } | null) => {
       const userId = actingAs(payload?.userId);
-      if (userId) socket.join(`user:${userId}`);
+      if (!userId) return;
+      socket.join(`user:${userId}`);
+      socket.data.userChannel = userId;
+      touchLastSeen(userId);
     });
 
     socket.on("join:room", async (payload: string | { roomId?: string; userId?: string }) => {
@@ -176,6 +183,9 @@ export function initSocket(httpServer: HttpServer): Server {
     // Connection lost: mark the player away. They get a short grace period on
     // their turn, then the autopilot plays for them until they reconnect.
     socket.on("disconnect", async () => {
+      // Last app window closed: remember when, for "Seen 2 h ago".
+      const channelUser = socket.data?.userChannel as string | undefined;
+      if (channelUser && !io?.sockets.adapter.rooms.get(`user:${channelUser}`)?.size) touchLastSeen(channelUser);
       const roomId = socket.data?.roomId as string | undefined;
       const userId = socket.data?.userId as string | undefined;
       if (!roomId || !userId || !io) return;
@@ -191,6 +201,23 @@ export function initSocket(httpServer: HttpServer): Server {
   });
 
   return io;
+}
+
+/** Who of these players has the app open: "online" on screen, "away" in the background. */
+export function onlineUsers(ids: string[]): Map<string, Online> {
+  const out = new Map<string, Online>();
+  if (!io) return out;
+  for (const id of ids) {
+    const sids = io.sockets.adapter.rooms.get(`user:${id}`);
+    if (!sids?.size) continue;
+    const onScreen = [...sids].some((sid) => io!.sockets.sockets.get(sid)?.data?.background !== true);
+    out.set(id, onScreen ? "online" : "away");
+  }
+  return out;
+}
+
+function touchLastSeen(userId: string) {
+  Profile.updateOne({ clerkUserId: userId }, { $set: { lastSeenAt: new Date() } }).catch(() => {});
 }
 
 export function getIO(): Server {

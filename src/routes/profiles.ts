@@ -12,6 +12,7 @@ import * as gameService from "../services/gameService.js";
 import { cleanName, escapeRegex, isOffensive, USERNAME_MAX } from "../lib/names.js";
 import { rateLimit } from "../lib/rateLimit.js";
 import * as safety from "../services/safetyService.js";
+import { forgetUser } from "../services/friendService.js";
 
 const syncLimit = rateLimit("sync", 30, 60_000);
 
@@ -178,6 +179,7 @@ router.delete("/me", requireAuth, async (req, res) => {
       }
     }
 
+    await forgetUser(userId);
     await Profile.deleteOne({ clerkUserId: userId });
     emitLobbyUpdate();
 

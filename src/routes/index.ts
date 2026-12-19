@@ -6,6 +6,7 @@ import historyRouter from "./history.js";
 import adminRouter from "./admin.js";
 import reportsRouter from "./reports.js";
 import clientErrorsRouter from "./clientErrors.js";
+import friendsRouter from "./friends.js";
 
 const router = Router();
 
@@ -20,5 +21,6 @@ router.use("/history", historyRouter);
 router.use("/admin", adminRouter);
 router.use("/reports", reportsRouter);
 router.use("/client-errors", clientErrorsRouter);
+router.use("/friends", friendsRouter);
 
 export default router;
