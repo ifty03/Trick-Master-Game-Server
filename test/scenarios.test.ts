@@ -276,3 +276,59 @@ describe("concurrency", () => {
     expect(h.rounds).toHaveLength(3);
   });
 });
+
+describe("taps that arrive after the time ran out", () => {
+  it("are not errors: the player just gets the game as it is now", async () => {
+    const roomId = await newGame(3);
+    let gs = await state(roomId);
+    const dealer = await seatUser(roomId, gs.dealerSeat);
+    // Time ran out and the autopilot dealt: the dealer's late tap changes nothing.
+    await expireAndSweep(roomId);
+    expect((await state(roomId)).phase).toBe("bidding");
+    expect((await svc.shuffleAndDeal(roomId, dealer)).phase).toBe("bidding");
+
+    // A late bid after the autopilot already bid for you is ignored, not refused.
+    gs = await state(roomId);
+    const first = await seatUser(roomId, gs.currentTurnSeat);
+    await expireAndSweep(roomId);
+    const autoBid = (await state(roomId)).bids[first];
+    expect(autoBid).not.toBeNull();
+    await svc.submitBid(roomId, first, 999);
+    expect((await state(roomId)).bids[first]).toBe(autoBid);
+
+    // Bidding out of turn is the same: nothing happens.
+    gs = await state(roomId);
+    const onTurn = await seatUser(roomId, gs.currentTurnSeat);
+    const waiting = ["u1", "u2", "u3"].find((u) => u !== onTurn && u !== first)!;
+    await svc.submitBid(roomId, waiting, 5);
+    expect((await state(roomId)).bids[waiting]).toBeNull();
+
+    // Late taps in the challenge window and on round results are harmless too.
+    await bidAll(roomId);
+    await expect(svc.throwChallenge(roomId, "u1", "u2")).resolves.toBeTruthy();
+    await expect(svc.answerChallenge(roomId, "u2", true)).resolves.toBeTruthy();
+    await expect(svc.challengeDone(roomId, "u3")).resolves.toBeTruthy();
+    await expect(svc.markReady(roomId, "u1")).resolves.toBeTruthy();
+    // A late card is ignored when it's no longer your turn.
+    gs = await state(roomId);
+    if (gs.phase === "playing") {
+      const turnUser = await seatUser(roomId, gs.currentTurnSeat);
+      const other = ["u1", "u2", "u3"].find((u) => u !== turnUser)!;
+      const before = JSON.stringify((await state(roomId)).hands);
+      await expect(svc.playCard(roomId, other, (gs.hands as any)[other][0])).resolves.toBeTruthy();
+      expect(JSON.stringify((await state(roomId)).hands)).toBe(before);
+    }
+  });
+
+  it("still refuses outsiders and real mistakes", async () => {
+    const roomId = await newGame(3);
+    await expect(svc.shuffleAndDeal(roomId, "stranger")).rejects.toThrow(/not in this game/);
+    await dealIfNeeded(roomId);
+    await bidAll(roomId);
+    const gs = await state(roomId);
+    if (gs.phase === "playing") {
+      const turnUser = await seatUser(roomId, gs.currentTurnSeat);
+      await expect(svc.playCard(roomId, turnUser, 99999)).rejects.toThrow(/not in your hand/);
+    }
+  });
+});

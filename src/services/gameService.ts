@@ -405,22 +405,45 @@ export function startGame(roomId: string, hostUserId: string) {
   });
 }
 
+// Too late is not an error. A player's tap can arrive after their time ran out
+// and the autopilot (or the timer) already did it: then there's nothing to do,
+// and they simply get the game as it is now (their screen moves on with it).
+// Only real mistakes (a card you don't have, a bad bid) are still refused.
+function seatOf(ctx: Ctx, userId: string) {
+  return ctx.players.find((p) => p.clerkUserId === userId)?.seatOrder;
+}
+function mustBeSeated(ctx: Ctx, userId: string) {
+  if (seatOf(ctx, userId) === undefined) throw new Error("You are not in this game");
+}
+
 export function shuffleAndDeal(roomId: string, userId: string) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
-    if (ctx.gs.phase !== "dealing") throw new Error("Not in dealing phase");
-    const dealer = ctx.players.find((p) => p.seatOrder === ctx.gs.dealerSeat);
-    if (dealer?.clerkUserId !== userId) throw new Error("Only the dealer can shuffle and deal");
+    mustBeSeated(ctx, userId);
+    if (ctx.gs.phase !== "dealing" || ctx.gs.dealerSeat !== seatOf(ctx, userId)) return mapGameState(ctx.gs);
     return stepDeal(ctx);
   });
 }
 
 export function submitBid(roomId: string, userId: string, bid: number) {
-  return locked(roomId, async () => stepBid(await mustLoad(roomId), userId, bid));
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    mustBeSeated(ctx, userId);
+    const already = (ctx.gs.bids as Record<string, number | null> | undefined)?.[userId];
+    if (ctx.gs.phase !== "bidding" || ctx.gs.currentTurnSeat !== seatOf(ctx, userId) || (already !== null && already !== undefined)) {
+      return mapGameState(ctx.gs);
+    }
+    return stepBid(ctx, userId, bid);
+  });
 }
 
 export function playCard(roomId: string, userId: string, card: number) {
-  return locked(roomId, async () => stepPlay(await mustLoad(roomId), userId, card));
+  return locked(roomId, async () => {
+    const ctx = await mustLoad(roomId);
+    mustBeSeated(ctx, userId);
+    if (ctx.gs.phase !== "playing" || ctx.gs.currentTurnSeat !== seatOf(ctx, userId)) return mapGameState(ctx.gs);
+    return stepPlay(ctx, userId, card);
+  });
 }
 
 export async function getGameState(roomId: string) {
@@ -454,6 +477,8 @@ export function markReady(roomId: string, userId: string) {
 export function throwChallenge(roomId: string, userId: string, targetId: string) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
+    mustBeSeated(ctx, userId);
+    if (ctx.gs.phase !== "challenge") return mapGameState(ctx.gs); // the window already closed
     // Practice bots can be challenged too; they answer at once.
     const online = (uid: string) => isBotId(uid) || ctx.docs.find((d) => d.clerkUserId === uid)?.status === "online";
     const now = Date.now();
@@ -485,7 +510,11 @@ async function markChicken(ctx: Ctx, uid: string, by: string) {
 export function answerChallenge(roomId: string, userId: string, accept: boolean) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
+    mustBeSeated(ctx, userId);
     const now = Date.now();
+    // The window closed, or the challenge ran out: it's over, nothing to answer.
+    const mine = engineState(ctx.gs).challenges?.find((c) => c.targetId === userId && c.status === "pending");
+    if (ctx.gs.phase !== "challenge" || !mine || now > mine.expiresAt) return mapGameState(ctx.gs);
     const s = respondChallenge(engineState(ctx.gs), userId, accept, now);
     writeState(ctx.gs, s);
     if (!accept) {
@@ -501,8 +530,8 @@ export function answerChallenge(roomId: string, userId: string, accept: boolean)
 export function challengeDone(roomId: string, userId: string) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
-    if (ctx.gs.phase !== "challenge") throw new Error("Challenges are closed");
-    if (!ctx.players.some((p) => p.clerkUserId === userId)) throw new Error("You are not in this game");
+    mustBeSeated(ctx, userId);
+    if (ctx.gs.phase !== "challenge") return mapGameState(ctx.gs);
     ctx.gs.readyPlayers = [...new Set([...(ctx.gs.readyPlayers ?? []), userId])];
     if (everyoneDone(ctx)) return stepStartPlay(ctx);
     return commit(ctx);
