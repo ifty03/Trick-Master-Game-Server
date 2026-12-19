@@ -34,6 +34,7 @@ export function mapRoom(doc: any) {
     challengeMode?: boolean;
     practice?: boolean;
     friendsOnly?: boolean;
+    allowSpectators?: boolean;
     createdAt?: Date;
   };
   return {
@@ -50,6 +51,7 @@ export function mapRoom(doc: any) {
     is_private: !!d.password,
     password: d.password ? PRIVATE_PLACEHOLDER : null,
     short_id: d.shortId ?? null,
+    allow_spectators: d.allowSpectators !== false,
     roast_mode: d.roastMode ?? false,
     challenge_mode: d.challengeMode ?? false,
     practice: d.practice ?? false,

@@ -7,7 +7,8 @@ import { GameState } from "../models/GameState.js";
 import { Profile } from "../models/Profile.js";
 import { requireAuth } from "../middleware/auth.js";
 import { mapRoom, mapRoomPlayer, viewFor } from "../lib/serialize.js";
-import { emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate } from "../socket/index.js";
+import { emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate, endWatching } from "../socket/index.js";
+import { checkWatch, liveTables, spectatorCount, WatchError } from "../services/watchService.js";
 import * as gameService from "../services/gameService.js";
 import { invalidateRoast } from "../services/roastService.js";
 import * as roomService from "../services/roomService.js";
@@ -78,10 +79,53 @@ router.get("/", requireAuth, async (req, res) => {
     })
       .sort({ createdAt: -1 })
       .limit(20);
-    res.json(rooms.map((r) => mapRoom(r)));
+    res.json(rooms.map((r) => withCodeFor(r, me, r.creatorId === me)));
   } catch (e) {
     console.error("list rooms error:", e);
     res.status(500).json({ error: "Failed to list rooms" });
+  }
+});
+
+/**
+ * A password table's code lets people watch its game, so only the people at
+ * it (and those invited) see the code; they share it on purpose (invite link).
+ */
+function withCodeFor(room: any, userId: string, seated: boolean) {
+  const mapped = mapRoom(room);
+  const mayShare = seated || !room.password || (room.invitedIds ?? []).includes(userId);
+  return mayShare ? mapped : { ...mapped, short_id: null };
+}
+
+// Games you could watch now: friends' games first, then open tables.
+router.get("/live", requireAuth, async (req, res) => {
+  try {
+    res.json({ tables: await liveTables(req.auth!.userId) });
+  } catch (e) {
+    console.error("live tables error:", e);
+    res.status(500).json({ error: "Failed to load live games" });
+  }
+});
+
+// The table as a spectator sees it (no hands), once they're allowed to watch.
+// ?code= is the table code from an invite link (lets you watch a private game).
+router.get("/:id/watch", requireAuth, async (req, res) => {
+  try {
+    const roomId = req.params.id as string;
+    const { room, seats } = await checkWatch(roomId, req.auth!.userId, req.query.code);
+    const gameState = await gameService.getGameState(roomId);
+    res.json({
+      room: mapRoom(room),
+      players: seats.map((p) => mapRoomPlayer(p)),
+      game_state: gameState ? viewFor(gameState, undefined) : null,
+      spectators: spectatorCount(roomId),
+    });
+  } catch (e) {
+    if (e instanceof WatchError) {
+      res.status(e.code === "not_found" ? 404 : 403).json({ error: e.message, code: e.code });
+      return;
+    }
+    console.error("watch error:", e);
+    res.status(500).json({ error: "Failed to load the game" });
   }
 });
 
@@ -216,7 +260,7 @@ router.get("/:id", requireAuth, async (req, res) => {
     const seated = players.some((p) => p.clerkUserId === req.auth!.userId);
 
     res.json({
-      room: mapRoom(room),
+      room: withCodeFor(room, req.auth!.userId, seated),
       invites: seated && room.status === "waiting" ? { invited: room.invitedIds ?? [], declined: room.declinedIds ?? [] } : undefined,
       players: players.map((p) => mapRoomPlayer(p)),
       // Only your own hand; someone not at the table sees no hands.
@@ -449,6 +493,39 @@ router.post("/:id/challenge", requireAuth, async (req, res) => {
     res.json({ room: mapRoom(room) });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to change challenge mode" });
+  }
+});
+
+// Host: let people watch this game, or send the spectators away.
+router.post("/:id/spectators", requireAuth, async (req, res) => {
+  try {
+    const roomId = req.params.id as string;
+    if (!mongoose.isValidObjectId(roomId)) {
+      res.status(400).json({ error: "Invalid room id" });
+      return;
+    }
+    const allowed = (req.body as { allowed?: unknown })?.allowed;
+    if (typeof allowed !== "boolean") {
+      res.status(400).json({ error: "allowed must be true or false" });
+      return;
+    }
+    const room = await Room.findById(roomId);
+    if (!room) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+    if (room.creatorId !== req.auth!.userId) {
+      res.status(403).json({ error: "Only the host can change this" });
+      return;
+    }
+    room.allowSpectators = allowed;
+    await room.save();
+    emitRoomUpdate(roomId, { allow_spectators: allowed });
+    if (!allowed) await endWatching(roomId, "host");
+    res.json({ room: mapRoom(room) });
+  } catch (e) {
+    console.error("spectators toggle error:", e);
+    res.status(400).json({ error: "Failed to change spectators" });
   }
 });
 

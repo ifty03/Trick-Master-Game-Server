@@ -295,7 +295,8 @@ describe("quick emotes", () => {
 
     expect(await send(a, "emote", { emote: "fire" })).toEqual({ ok: true });
     expect(await send(a, "emote", { emote: "middle_finger" })).toMatchObject({ ok: false, reason: "Unknown emote" });
-    expect(await send(outsider, "emote", { emote: "fire" })).toMatchObject({ ok: false, reason: "Not at this table" });
+    // Someone without a seat isn't even let into a game being played (they'd have to watch).
+    expect(await send(outsider, "emote", { emote: "fire" })).toMatchObject({ ok: false, reason: "Not at a table" });
     // burst of 3, then too fast
     await send(a, "emote", { emote: "laugh" });
     await send(a, "emote", { emote: "clap" });

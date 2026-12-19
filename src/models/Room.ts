@@ -22,6 +22,8 @@ const roomSchema = new Schema(
     declinedIds: { type: [String], default: [] },
     // Only the host's friends (and invited players) can see and join it.
     friendsOnly: { type: Boolean, default: false },
+    // Others may watch the game (the host can turn it off).
+    allowSpectators: { type: Boolean, default: true },
     // Practice game against bots (never listed in the lobby).
     practice: { type: Boolean, default: false },
     // Set on a rematch table: the game it follows.
