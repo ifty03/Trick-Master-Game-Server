@@ -63,6 +63,15 @@ type Ack = { ok: boolean; reason?: string; code?: string; spectators?: number };
 const send = (s: Socket, event: string, payload: unknown) =>
   new Promise<Ack>((resolve) => s.emit(event, payload, (res: Ack) => resolve(res)));
 
+/** Take a seat's place at the table: the game arrives once the join is done, however long that takes. */
+async function joinAs(s: Socket, roomId: string, userId: string) {
+  const joined = new Promise((r) => s.once("game:state", r));
+  s.emit("join:room", { roomId, userId });
+  await joined;
+}
+/** Wait until this holds, instead of guessing how long a busy machine needs. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 4000, interval: 20 });
+
 async function newGame() {
   const room = await Room.create({ name: "Watched", creatorId: "u1", status: "waiting", cardsPerPlayer: 2, totalRounds: 1 });
   const roomId = String(room._id);
@@ -75,10 +84,7 @@ describe("spectators over sockets", () => {
   it("get the table without hands, and the players see the count", async () => {
     const roomId = await newGame();
     const player = await open("u1");
-    // The table arrives once the join is done, however long that takes.
-    const joined = new Promise((r) => player.once("game:state", r));
-    player.emit("join:room", { roomId, userId: "u1" });
-    await joined;
+    await joinAs(player, roomId, "u1");
     const counts: number[] = [];
     player.on("spectators", (e) => counts.push(e.count));
 
@@ -87,24 +93,21 @@ describe("spectators over sockets", () => {
     w.on("game:state", (g) => states.push(g));
     const ack = await send(w, "watch:room", { roomId });
     expect(ack).toMatchObject({ ok: true, spectators: 1 });
-    await wait(100);
-    expect(states.length).toBeGreaterThan(0);
+    await until(() => expect(states.length).toBeGreaterThan(0));
     expect(states[0].hands).toEqual({});
-    expect(counts).toEqual([1]);
+    await until(() => expect(counts).toEqual([1]));
 
     // Game updates reach the spectator, still without hands.
     states.length = 0;
     const gs = await svc.getGameState(roomId);
     const { emitGameState } = await import("../src/socket/index.js");
     emitGameState(roomId, gs!);
-    await wait(100);
-    expect(states.length).toBe(1);
+    await until(() => expect(states.length).toBe(1));
     expect(states[0].hands).toEqual({});
 
     w.disconnect();
-    await wait(150);
+    await until(() => expect(counts).toEqual([1, 0]));
     expect(spectatorCount(roomId)).toBe(0);
-    expect(counts).toEqual([1, 0]);
   });
 
   it("can't take part: no seat, no emotes, and plain join:room is refused", async () => {
@@ -113,8 +116,7 @@ describe("spectators over sockets", () => {
     const refused: unknown[] = [];
     w.on("watch:required", (e) => refused.push(e));
     w.emit("join:room", { roomId, userId: "w1" });
-    await wait(100);
-    expect(refused).toEqual([{ room_id: roomId }]);
+    await until(() => expect(refused).toEqual([{ room_id: roomId }]));
 
     await send(w, "watch:room", { roomId });
     expect(await send(w, "emote", { emote: "fire" })).toMatchObject({ ok: false });
@@ -125,8 +127,7 @@ describe("spectators over sockets", () => {
   it("cheer, rate-limited, and only while watching", async () => {
     const roomId = await newGame();
     const player = await open("u1");
-    player.emit("join:room", { roomId, userId: "u1" });
-    await wait(100);
+    await joinAs(player, roomId, "u1");
     const cheers: unknown[] = [];
     player.on("watch:react", (e) => cheers.push(e));
     const w = await open("w1");
@@ -137,9 +138,8 @@ describe("spectators over sockets", () => {
     await send(w, "watch:react", { emote: "fire" });
     await send(w, "watch:react", { emote: "laugh" });
     expect((await send(w, "watch:react", { emote: "fire" })).reason).toBe("Too fast");
-    await wait(100);
+    await until(() => expect(cheers).toHaveLength(3));
     expect(cheers[0]).toEqual({ emote: "clap", name: "Nw1" });
-    expect(cheers).toHaveLength(3);
     // A player can't use the spectators' cheer.
     expect((await send(player, "watch:react", { emote: "clap" })).ok).toBe(false);
   });
@@ -154,8 +154,7 @@ describe("spectators over sockets", () => {
     await send(w2, "watch:room", { roomId });
     expect(spectatorCount(roomId)).toBe(2);
     await endWatching(roomId, "host");
-    await wait(100);
-    expect(gone).toEqual([{ room_id: roomId, reason: "host" }]);
+    await until(() => expect(gone).toEqual([{ room_id: roomId, reason: "host" }]));
     expect(spectatorCount(roomId)).toBe(0);
     // No more game updates for them.
     const states: unknown[] = [];
@@ -174,9 +173,8 @@ describe("spectators over sockets", () => {
     p.on("watch:required", (e) => refused.push(e));
     p.on("game:state", (g) => states.push(g));
     p.emit("join:room", roomId);
-    await wait(150);
+    await until(() => expect(states).toHaveLength(1));
     expect(refused).toEqual([]);
-    expect(states).toHaveLength(1);
     // It counts as the player: only players can send emotes.
     expect(await send(p, "emote", { emote: "fire" })).toEqual({ ok: true });
   });
