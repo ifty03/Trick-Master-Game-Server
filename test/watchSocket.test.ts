@@ -75,8 +75,10 @@ describe("spectators over sockets", () => {
   it("get the table without hands, and the players see the count", async () => {
     const roomId = await newGame();
     const player = await open("u1");
+    // The table arrives once the join is done, however long that takes.
+    const joined = new Promise((r) => player.once("game:state", r));
     player.emit("join:room", { roomId, userId: "u1" });
-    await wait(100);
+    await joined;
     const counts: number[] = [];
     player.on("spectators", (e) => counts.push(e.count));
 
