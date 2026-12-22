@@ -13,6 +13,7 @@ import * as svc from "../src/services/gameService.js";
 import { createPractice, recentPlayers, rematch } from "../src/services/roomService.js";
 import { sweepOnce } from "../src/lib/sweeper.js";
 import { isBotId } from "../src/lib/bots.js";
+import { botBrain } from "../src/lib/botBrain.js";
 import { Rating } from "../src/models/Rating.js";
 
 let mongo: MongoMemoryServer;
@@ -92,7 +93,8 @@ describe("practice vs bots", () => {
   });
 
   it("lets you challenge a bot, which answers straight away", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.9); // bots never challenge; a bot declines
+    vi.spyOn(botBrain, "thinkChallenge").mockReturnValue(-1); // bots never challenge
+    vi.spyOn(botBrain, "thinkAnswer").mockReturnValue(false); // a bot declines
     const { room } = await practice({ challengeMode: true, bots: 2 });
     const roomId = String(room._id);
     let challenged = false;
@@ -115,7 +117,8 @@ describe("practice vs bots", () => {
   }, 60_000);
 
   it("sometimes has a bot challenge you", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.1); // under the chance: a bot challenges
+    vi.spyOn(Math, "random").mockReturnValue(0.1); // under the chance...
+    vi.spyOn(botBrain, "thinkChallenge").mockReturnValue(100); // ...and it likes the odds
     const { room } = await practice({ challengeMode: true, bots: 2 });
     const roomId = String(room._id);
     let seen: any[] = [];
