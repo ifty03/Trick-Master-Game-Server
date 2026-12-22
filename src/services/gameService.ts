@@ -38,7 +38,8 @@ import { invalidateRoast } from "./roastService.js";
 import { forgetRoom, notifyTurn } from "./turnNotify.js";
 import { withdrawInvites } from "./inviteService.js";
 import { rateFinishedGame } from "./ratingService.js";
-import { BOT_ACCEPT_CHANCE, BOT_CHALLENGE_CHANCE, isBotId } from "../lib/bots.js";
+import { BOT_CHALLENGE_CHANCE, isBotId } from "../lib/bots.js";
+import { botBrain, botView, cautionOf } from "../lib/botBrain.js";
 
 // ---------------------------------------------------------------------------
 // Loading and saving
@@ -223,14 +224,18 @@ function onlineHumans(ctx: Ctx) {
   return ctx.docs.filter((d) => d.status === "online");
 }
 
-/** Practice games: a bot sometimes challenges a human who bid more than 0. */
+/** Practice games: a bot challenges a human whose bid it thinks will probably fail. */
 function botsMayChallenge(ctx: Ctx, rand: () => number = Math.random) {
   const bots = ctx.players.filter((p) => isBotId(p.clerkUserId));
   if (!bots.length) return;
   const targets = onlineHumans(ctx).filter((d) => ((ctx.gs.bids as Record<string, number | null>)[d.clerkUserId] ?? 0) > 0);
   for (const t of targets) {
     if (rand() >= BOT_CHALLENGE_CHANCE) continue;
-    const bot = bots[Math.floor(rand() * bots.length)];
+    const seat = [...ctx.players].sort((a, b) => a.seatOrder - b.seatOrder).findIndex((p) => p.clerkUserId === t.clerkUserId);
+    const [{ bot, worth }] = bots
+      .map((bot) => ({ bot, worth: botBrain.thinkChallenge(botView(engineState(ctx.gs), ctx.players, bot.clerkUserId, ctx.room.totalRounds), seat) }))
+      .sort((a, b) => b.worth - a.worth);
+    if (worth <= 0) continue; // nobody likes the odds
     try {
       writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, bot.clerkUserId, t.clerkUserId, Date.now()));
     } catch {
@@ -316,8 +321,13 @@ async function autoAct(ctx: Ctx) {
   if (s.phase === "dealing") return stepDeal(ctx);
 
   const hand = s.hands[actor.clerkUserId] ?? [];
-  // Analytics: the autopilot covering for a human (bots always play this way).
-  if ((s.phase === "bidding" || s.phase === "playing") && !isBotId(actor.clerkUserId)) countAutoMove(ctx.roomId);
+  if (isBotId(actor.clerkUserId)) {
+    const view = botView(s, ctx.players, actor.clerkUserId, ctx.room.totalRounds);
+    if (s.phase === "bidding") return stepBid(ctx, actor.clerkUserId, botBrain.thinkBid(view, cautionOf(actor.clerkUserId)));
+    if (s.phase === "playing") return stepPlay(ctx, actor.clerkUserId, botBrain.thinkPlay(view));
+  }
+  // The autopilot covering for a human stays simple: being away is never an advantage.
+  if (s.phase === "bidding" || s.phase === "playing") countAutoMove(ctx.roomId);
   if (s.phase === "bidding") {
     return stepBid(ctx, actor.clerkUserId, chooseBid(hand, ctx.players.length, ctx.room.cardsPerPlayer));
   }
@@ -484,7 +494,7 @@ export function throwChallenge(roomId: string, userId: string, targetId: string)
     const now = Date.now();
     writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, userId, targetId, now, online));
     if (isBotId(targetId)) {
-      const accept = Math.random() < BOT_ACCEPT_CHANCE;
+      const accept = botBrain.thinkAnswer(botView(engineState(ctx.gs), ctx.players, targetId, ctx.room.totalRounds), cautionOf(targetId));
       writeState(ctx.gs, respondChallenge(engineState(ctx.gs), targetId, accept, now));
       if (!accept) await markChicken(ctx, targetId, userId);
     }
