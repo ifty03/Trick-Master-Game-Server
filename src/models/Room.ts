@@ -26,6 +26,8 @@ const roomSchema = new Schema(
     allowSpectators: { type: Boolean, default: true },
     // Practice game against bots (never listed in the lobby).
     practice: { type: Boolean, default: false },
+    // How well its bots play.
+    botLevel: { type: String, enum: ["easy", "normal", "hard"], default: "normal" },
     // Set on a rematch table: the game it follows.
     rematchOf: { type: Schema.Types.ObjectId, default: null },
   },

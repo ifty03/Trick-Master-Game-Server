@@ -7,7 +7,7 @@ import { generateShortId } from "../lib/gameLogic.js";
 import { emitLobbyUpdate, emitRoomUpdate, emitToRoom, emitToUser } from "../socket/index.js";
 import { spectatorIds } from "./watchService.js";
 import { sendPush } from "./pushService.js";
-import { BOT_NAMES, BOT_PREFIX, isBotId, MAX_BOTS } from "../lib/bots.js";
+import { BOT_NAMES, BOT_PREFIX, isBotId, MAX_BOTS, botLevelOf, type BotLevel } from "../lib/bots.js";
 import * as gameService from "./gameService.js";
 import { blockedBy, whoBlocked } from "./safetyService.js";
 import { INVITE_TTL_MS, withdrawInvites } from "./inviteService.js";
@@ -31,6 +31,7 @@ export interface NewRoom {
   practice?: boolean;
   friendsOnly?: boolean;
   allowSpectators?: boolean;
+  botLevel?: BotLevel;
 }
 
 async function freeShortId() {
@@ -59,6 +60,7 @@ export async function createRoom(o: NewRoom) {
     practice: !!o.practice,
     friendsOnly: !!o.friendsOnly,
     allowSpectators: o.allowSpectators !== false,
+    botLevel: botLevelOf(o.botLevel),
   });
   const profile = await Profile.findOne({ clerkUserId: o.creatorId });
   const player = await RoomPlayer.create({
@@ -195,6 +197,7 @@ export async function rematch(oldRoomId: string, userId: string, username: strin
       totalRounds: h.totalRounds,
       roastMode: !!h.roastMode,
       challengeMode: !!(h as unknown as { challengeMode?: boolean }).challengeMode,
+      botLevel: botLevelOf(h.botLevel),
     });
     return { room, created: true };
   }
@@ -265,6 +268,7 @@ export async function createPractice(o: {
   totalRounds: number;
   roastMode: boolean;
   challengeMode: boolean;
+  botLevel?: BotLevel;
 }) {
   const bots = Math.min(MAX_BOTS, Math.max(1, Math.floor(o.bots)));
   const { room } = await createRoom({
@@ -277,6 +281,7 @@ export async function createPractice(o: {
     roastMode: o.roastMode,
     challengeMode: o.challengeMode,
     practice: true,
+    botLevel: o.botLevel,
   });
   const roomId = String(room._id);
   for (let i = 0; i < bots; i++) {

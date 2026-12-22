@@ -16,7 +16,7 @@ function seeded(seed: number) {
 }
 
 const view = (o: Partial<BotView>): BotView => ({
-  n: 3, me: 0, starter: 0, hand: [], unseen: [], handSizes: [], bids: [0, 0, 0], collected: [0, 0, 0],
+  level: "hard", n: 3, me: 0, starter: 0, hand: [], unseen: [], handSizes: [], bids: [0, 0, 0], collected: [0, 0, 0],
   scores: [0, 0, 0], trick: [], duels: [], lastRound: false, ...o,
 });
 
@@ -75,29 +75,34 @@ describe("bot brain", () => {
     expect(new Set(Array.from({ length: 12 }, () => thinkPlay(v, rand))).size).toBeGreaterThan(1);
   });
 
-  it("clearly outscores the simple autopilot", () => {
+  // One bot of each level at the same table as two simple players.
+  it("plays better at each level: easy < normal < hard", () => {
     const real = Math.random;
     Math.random = seeded(6); // the deals
     try {
-      let mine = 0;
-      let theirs = 0;
-      for (let g = 0; g < 8; g++) {
+      const levels = ["easy", "normal", "hard"] as const;
+      const total = { easy: 0, normal: 0, hard: 0 };
+      for (let g = 0; g < 48; g++) {
+        const levelOf = (id: string) => levels[(players.findIndex((p) => p.clerkUserId === id) + g) % 4];
         let s = initialState(players);
         while (s.phase !== "finished") {
           if (s.phase === "scoring") s = nextRound(s, players);
           s = deal(s, players, 10);
           while (s.phase === "bidding" || s.phase === "playing") {
             const id = currentActor(s, players)!.clerkUserId;
-            const smart = id === "a";
-            const v = botView(s, players, id, 2);
-            if (s.phase === "bidding") s = applyBid(s, players, id, smart ? thinkBid(v) : chooseBid(s.hands[id], 4, 10));
-            else s = applyPlay(s, players, id, smart ? thinkPlay(v) : choosePlay(s.hands[id], s.currentTrick, s.bids[id]! - s.tricksCollected[id]), 2).state;
+            const level = levelOf(id);
+            const v = botView(s, players, id, 2, level);
+            if (s.phase === "bidding") s = applyBid(s, players, id, level ? thinkBid(v) : chooseBid(s.hands[id], 4, 10));
+            else s = applyPlay(s, players, id, level ? thinkPlay(v) : choosePlay(s.hands[id], s.currentTrick, s.bids[id]! - s.tricksCollected[id]), 2).state;
           }
         }
-        mine += s.scores.a;
-        theirs += (s.scores.b + s.scores.c + s.scores.d) / 3;
+        for (const p of players) {
+          const level = levelOf(p.clerkUserId);
+          if (level) total[level] += s.scores[p.clerkUserId];
+        }
       }
-      expect(mine).toBeGreaterThan(theirs * 1.3);
+      expect(total.normal).toBeGreaterThan(total.easy * 1.2);
+      expect(total.hard).toBeGreaterThan(total.normal * 1.05);
     } finally {
       Math.random = real;
     }

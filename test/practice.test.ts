@@ -12,7 +12,8 @@ import { Profile } from "../src/models/Profile.js";
 import * as svc from "../src/services/gameService.js";
 import { createPractice, recentPlayers, rematch } from "../src/services/roomService.js";
 import { sweepOnce } from "../src/lib/sweeper.js";
-import { isBotId } from "../src/lib/bots.js";
+import { isBotId, botLevelOf } from "../src/lib/bots.js";
+import { mapRoom } from "../src/lib/serialize.js";
 import { botBrain } from "../src/lib/botBrain.js";
 import { Rating } from "../src/models/Rating.js";
 
@@ -132,13 +133,27 @@ describe("practice vs bots", () => {
     expect(seen[0].targetId).toBe("me");
   }, 60_000);
 
+  it("uses the chosen bot level, normal if none was chosen", async () => {
+    const seen: string[] = [];
+    const real = botBrain.thinkBid;
+    vi.spyOn(botBrain, "thinkBid").mockImplementation((v, ...rest) => (seen.push(v.level), real(v, ...rest)));
+    const { room } = await practice({ bots: 1, botLevel: "easy" });
+    expect(mapRoom(room).bot_level).toBe("easy");
+    await playOut(String(room._id));
+    expect(seen.length).toBeGreaterThan(0);
+    expect(new Set(seen)).toEqual(new Set(["easy"]));
+    expect((await practice({ bots: 1 })).room.botLevel).toBe("normal");
+    expect(botLevelOf("impossible")).toBe("normal");
+  }, 60_000);
+
   it("rematch of a practice game deals a new practice game", async () => {
-    const { room } = await practice({ bots: 2 });
+    const { room } = await practice({ bots: 2, botLevel: "hard" });
     const roomId = String(room._id);
     await playOut(roomId);
     const { room: next, created } = await rematch(roomId, "me", "Me");
     expect(created).toBe(true);
     expect(next.practice).toBe(true);
+    expect(next.botLevel).toBe("hard");
     expect(next.status).toBe("playing");
     expect(await RoomPlayer.countDocuments({ roomId: next._id })).toBe(3);
     expect(await Room.countDocuments({ status: "waiting" })).toBe(0);

@@ -11,6 +11,7 @@ import { emitLobbyUpdate, emitRoomPlayers, emitRoomUpdate, endWatching } from ".
 import { checkWatch, liveTables, spectatorCount, WatchError } from "../services/watchService.js";
 import * as gameService from "../services/gameService.js";
 import { invalidateRoast } from "../services/roastService.js";
+import { botLevelOf } from "../lib/bots.js";
 import * as roomService from "../services/roomService.js";
 import { cleanName, isOffensive, ROOM_NAME_MAX, seatName } from "../lib/names.js";
 import { withRoomLock } from "../lib/roomLock.js";
@@ -318,6 +319,7 @@ router.post("/practice", requireAuth, createLimit, async (req, res) => {
       total_rounds?: number;
       roast_mode?: boolean;
       challenge_mode?: boolean;
+      bot_level?: string;
     };
     const { room, gameState } = await roomService.createPractice({
       userId: req.auth!.userId,
@@ -327,6 +329,7 @@ router.post("/practice", requireAuth, createLimit, async (req, res) => {
       totalRounds: intIn(b.total_rounds, 1, 10, 3),
       roastMode: b.roast_mode === true,
       challengeMode: b.challenge_mode !== false,
+      botLevel: botLevelOf(b.bot_level),
     });
     res.status(201).json({ room: mapRoom(room), game_state: gameState ? viewFor(gameState, req.auth!.userId) : null });
   } catch (e) {
