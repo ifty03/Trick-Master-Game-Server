@@ -6,17 +6,22 @@
 // a high card for a rich one, grabbing exactly what the bid still needs, and
 // spoiling a rival who is close to making theirs.
 //
+// Levels: hard is all of that. Normal looks ahead less, only minds its own bid and
+// slips now and then. Easy doesn't look ahead at all and makes plain mistakes.
+//
 // Bots don't cheat. `botView` gives them only what a person at the table could
 // know: their own hand, which cards haven't been seen yet (counting cards, but
 // not who holds them), and what's public (bids once revealed, points, the trick).
 
 import type { EngineState } from "./engine.js";
 import { getFirstPlayerSeat, type PlayerInput } from "./gameLogic.js";
-import { chooseBid } from "./autopilot.js";
+import { chooseBid, choosePlay } from "./autopilot.js";
+import type { BotLevel } from "./bots.js";
 
 type Rand = () => number;
 
 export interface BotView {
+  level: BotLevel;
   /** Seats 0..n-1 in turn order. */
   n: number;
   me: number;
@@ -37,10 +42,11 @@ export interface BotView {
   lastRound: boolean;
 }
 
-export function botView(s: EngineState, players: PlayerInput[], botId: string, totalRounds: number): BotView {
+export function botView(s: EngineState, players: PlayerInput[], botId: string, totalRounds: number, level: BotLevel = "hard"): BotView {
   const seats = [...players].sort((a, b) => a.seatOrder - b.seatOrder).map((p) => p.clerkUserId);
   const at = (id: string) => seats.indexOf(id);
   return {
+    level,
     n: seats.length,
     me: at(botId),
     starter: getFirstPlayerSeat(s.dealerSeat, players.length) - 1,
@@ -176,6 +182,7 @@ function valueOf(v: BotView, bids: number[], got: number[]): number {
     pts[d.to] += made(d.to) ? bids[d.to] : -bids[d.to];
     pts[d.from] += made(d.to) ? -bids[d.from] : bids[d.to];
   }
+  if (v.level === "normal") return pts[v.me]; // only minds its own bid
   let others = 0;
   let rival = -Infinity;
   for (let p = 0; p < v.n; p++) {
@@ -190,6 +197,16 @@ function valueOf(v: BotView, bids: number[], got: number[]): number {
 
 // ── Decisions ──
 
+/** How often a normal bot plays without thinking, and an easy one plays any card. */
+const NORMAL_SLIP = 0.3;
+const EASY_SLIP = 0.3;
+/** Imagined deals a normal bot weighs per move (a hard one does many more). */
+const NORMAL_RUNS = 10;
+
+const anyOf = <T>(a: T[], rand: Rand) => a[Math.floor(rand() * a.length)];
+const simplePlay = (v: BotView) =>
+  choosePlay(v.hand, v.trick.map((c) => ({ clerk_user_id: "", username: "", seat_order: c.seat, card: c.card })), (v.bids?.[v.me] ?? 0) - v.collected[v.me]);
+
 /** Card plays simulated per decision: keeps a bot's turn to a few milliseconds. */
 const WORK = 60_000;
 const runsFor = (cardsLeft: number, options: number) =>
@@ -198,13 +215,15 @@ const runsFor = (cardsLeft: number, options: number) =>
 export function thinkPlay(v: BotView, rand: Rand = Math.random): number {
   if (!v.hand.length) throw new Error("Empty hand");
   if (v.hand.length === 1 || !v.bids) return v.hand[0];
+  if (v.level === "easy") return rand() < EASY_SLIP ? anyOf(v.hand, rand) : simplePlay(v);
+  if (v.level === "normal" && rand() < NORMAL_SLIP) return simplePlay(v);
   const best = Math.max(0, ...v.trick.map((c) => c.card));
   // Every card that takes the lead, plus the few cheapest ones to throw away.
   const options = v.hand.filter((c, i) => c > best || i < 3);
   if (options.length === 1) return options[0];
 
   const totals = options.map(() => 0);
-  const runs = runsFor(v.unseen.length + v.hand.length, options.length);
+  const runs = v.level === "normal" ? NORMAL_RUNS : runsFor(v.unseen.length + v.hand.length, options.length);
   for (let r = 0; r < runs; r++) {
     // The same imagined deal for every option, so the comparison is fair.
     const hands = imagineHands(v, rand, v.bids);
@@ -217,7 +236,7 @@ export function thinkPlay(v: BotView, rand: Rand = Math.random): number {
   const top = Math.max(...totals);
   const slack = 0.02 * Math.max(50, v.bids[v.me]) * runs;
   const good = options.filter((_, i) => totals[i] >= top - slack);
-  return good[Math.floor(rand() * good.length)];
+  return anyOf(good, rand);
 }
 
 /**
@@ -244,6 +263,9 @@ export function chanceToMake(v: BotView, seat: number, rand: Rand = Math.random)
 export function thinkBid(v: BotView, caution = 1, rand: Rand = Math.random): number {
   const cards = v.hand.length;
   if (!cards || v.n < 2) return 0;
+  // Easy bots misjudge their hand, either way.
+  if (v.level === "easy") return Math.round((chooseBid(v.hand, v.n, cards) * (0.7 + 0.8 * rand())) / 5) * 5;
+  if (v.level === "normal") caution += 0.6; // plays less well, so bids less
   const guess = chooseBid(v.hand, v.n, cards) / 0.7;
   const options = [0.4, 0.55, 0.7, 0.85, 1, 1.15, 1.3, 1.5].map((f) => f * guess * (0.96 + 0.08 * rand()));
   const made = options.map(() => 0);
@@ -272,12 +294,14 @@ export function thinkBid(v: BotView, caution = 1, rand: Rand = Math.random): num
 /** Take a duel? Making it doubles the bid, missing it loses the bid. */
 export function thinkAnswer(v: BotView, caution = 1, rand: Rand = Math.random): boolean {
   if (!v.bids) return false;
+  if (v.level === "easy") return rand() < 0.65; // takes a chance
   return chanceToMake(v, v.me, rand) > 0.5 + 0.1 * (caution - 1) + 0.08 * (rand() - 0.5);
 }
 
 /** What challenging `target` is worth on average (above 0 is a good bet). */
 export function thinkChallenge(v: BotView, target: number, rand: Rand = Math.random): number {
   if (!v.bids) return -1;
+  if (v.level === "easy") return rand() < 0.25 ? 1 : -1; // now and then, for fun
   const p = chanceToMake(v, target, rand);
   return (1 - p) * v.bids[target] - p * v.bids[v.me];
 }

@@ -38,7 +38,7 @@ import { invalidateRoast } from "./roastService.js";
 import { forgetRoom, notifyTurn } from "./turnNotify.js";
 import { withdrawInvites } from "./inviteService.js";
 import { rateFinishedGame } from "./ratingService.js";
-import { BOT_CHALLENGE_CHANCE, isBotId } from "../lib/bots.js";
+import { BOT_CHALLENGE_CHANCE, botLevelOf, isBotId } from "../lib/bots.js";
 import { botBrain, botView, cautionOf } from "../lib/botBrain.js";
 
 // ---------------------------------------------------------------------------
@@ -224,6 +224,10 @@ function onlineHumans(ctx: Ctx) {
   return ctx.docs.filter((d) => d.status === "online");
 }
 
+/** What a bot can see, at this table's level. */
+const seeAs = (ctx: Ctx, botId: string) =>
+  botView(engineState(ctx.gs), ctx.players, botId, ctx.room.totalRounds, botLevelOf(ctx.room.botLevel));
+
 /** Practice games: a bot challenges a human whose bid it thinks will probably fail. */
 function botsMayChallenge(ctx: Ctx, rand: () => number = Math.random) {
   const bots = ctx.players.filter((p) => isBotId(p.clerkUserId));
@@ -233,7 +237,7 @@ function botsMayChallenge(ctx: Ctx, rand: () => number = Math.random) {
     if (rand() >= BOT_CHALLENGE_CHANCE) continue;
     const seat = [...ctx.players].sort((a, b) => a.seatOrder - b.seatOrder).findIndex((p) => p.clerkUserId === t.clerkUserId);
     const [{ bot, worth }] = bots
-      .map((bot) => ({ bot, worth: botBrain.thinkChallenge(botView(engineState(ctx.gs), ctx.players, bot.clerkUserId, ctx.room.totalRounds), seat) }))
+      .map((bot) => ({ bot, worth: botBrain.thinkChallenge(seeAs(ctx, bot.clerkUserId), seat) }))
       .sort((a, b) => b.worth - a.worth);
     if (worth <= 0) continue; // nobody likes the odds
     try {
@@ -322,7 +326,7 @@ async function autoAct(ctx: Ctx) {
 
   const hand = s.hands[actor.clerkUserId] ?? [];
   if (isBotId(actor.clerkUserId)) {
-    const view = botView(s, ctx.players, actor.clerkUserId, ctx.room.totalRounds);
+    const view = seeAs(ctx, actor.clerkUserId);
     if (s.phase === "bidding") return stepBid(ctx, actor.clerkUserId, botBrain.thinkBid(view, cautionOf(actor.clerkUserId)));
     if (s.phase === "playing") return stepPlay(ctx, actor.clerkUserId, botBrain.thinkPlay(view));
   }
@@ -494,7 +498,7 @@ export function throwChallenge(roomId: string, userId: string, targetId: string)
     const now = Date.now();
     writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, userId, targetId, now, online));
     if (isBotId(targetId)) {
-      const accept = botBrain.thinkAnswer(botView(engineState(ctx.gs), ctx.players, targetId, ctx.room.totalRounds), cautionOf(targetId));
+      const accept = botBrain.thinkAnswer(seeAs(ctx, targetId), cautionOf(targetId));
       writeState(ctx.gs, respondChallenge(engineState(ctx.gs), targetId, accept, now));
       if (!accept) await markChicken(ctx, targetId, userId);
     }
@@ -786,6 +790,7 @@ export async function saveGameHistory(roomId: string) {
       challengeMode: !!room.challengeMode,
       friendsOnly: !!room.friendsOnly,
       allowSpectators: room.allowSpectators !== false,
+      botLevel: botLevelOf(room.botLevel),
       password: room.password ?? null,
       roastStats: gs.roastStats ?? {},
     });

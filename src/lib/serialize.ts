@@ -33,6 +33,7 @@ export function mapRoom(doc: any) {
     roastMode?: boolean;
     challengeMode?: boolean;
     practice?: boolean;
+    botLevel?: string;
     friendsOnly?: boolean;
     allowSpectators?: boolean;
     createdAt?: Date;
@@ -55,6 +56,7 @@ export function mapRoom(doc: any) {
     roast_mode: d.roastMode ?? false,
     challenge_mode: d.challengeMode ?? false,
     practice: d.practice ?? false,
+    ...(d.practice ? { bot_level: d.botLevel ?? "normal" } : {}),
     friends_only: d.friendsOnly ?? false,
     created_at: d.createdAt?.toISOString() ?? new Date().toISOString(),
   };
