@@ -28,6 +28,9 @@ const gameStateSchema = new Schema(
     nicknames: { type: Schema.Types.Mixed, default: {} },
     // Challenge mode: this round's duels (see lib/engine.ts issueChallenge).
     challenges: { type: [Schema.Types.Mixed], default: [] },
+    // What a challenge is worth. Null in games started under the old duel rule.
+    challengeStake: { type: Number, default: null },
+    lastChallenged: { type: Schema.Types.Mixed, default: {} },
     // The results of the round just finished (shown on the results screen).
     lastRoundResults: { type: [Schema.Types.Mixed], default: [] },
     // No default: an empty default filled in on load would be written back on

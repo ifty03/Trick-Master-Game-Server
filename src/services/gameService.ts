@@ -7,6 +7,7 @@ import { GameHistory } from "../models/GameHistory.js";
 import { shuffledSeatOrders, type PlayerInput } from "../lib/gameLogic.js";
 import {
   applyBid,
+  caughtOut,
   issueChallenge,
   pendingChallenges,
   respondChallenge,
@@ -105,6 +106,8 @@ function engineState(gs: GameDoc): EngineState {
     scores: (gs.scores ?? {}) as Record<string, number>,
     challenges: (gs.challenges ?? []) as EngineState["challenges"],
     lastTrick: (gs.lastTrick ?? []) as EngineState["currentTrick"],
+    challengeStake: gs.challengeStake ?? undefined,
+    lastChallenged: (gs.lastChallenged ?? {}) as Record<string, string>,
   };
 }
 
@@ -121,7 +124,8 @@ function writeState(gs: GameDoc, s: EngineState) {
   gs.scores = s.scores;
   gs.challenges = s.challenges ?? [];
   gs.lastTrick = s.lastTrick ?? [];
-  for (const k of ["hands", "bids", "tricksCollected", "currentTrick", "scores", "challenges", "lastTrick"]) gs.markModified(k);
+  gs.lastChallenged = s.lastChallenged ?? {};
+  for (const k of ["hands", "bids", "tricksCollected", "currentTrick", "scores", "challenges", "lastTrick", "lastChallenged"]) gs.markModified(k);
 }
 
 function statusOf(ctx: Ctx, userId: string | undefined): PlayerStatus | undefined {
@@ -283,12 +287,24 @@ async function stepPlay(ctx: Ctx, userId: string, card: number) {
       playerResults: out.roundResults,
     });
   }
-  if (out.gameFinished) return finishGame(ctx);
+  const caught = caughtOut(out.state, out.roundResults ?? []);
+  if (out.gameFinished) {
+    // The last results show who missed now, not who did a round ago.
+    if (ctx.gs.challengeStake) {
+      ctx.gs.nicknames = Object.fromEntries(
+        Object.entries((ctx.gs.nicknames ?? {}) as Record<string, { id: string }>).filter(([, n]) => n.id !== "chicken"),
+      );
+      ctx.gs.markModified("nicknames");
+    }
+    for (const c of caught) await markChicken(ctx, c.id, c.by);
+    return finishGame(ctx);
+  }
   if (out.state.phase === "scoring") {
     ctx.gs.readyPlayers = [];
     // Last round's nicknames have had their round; a fresh roast begins.
     ctx.gs.nicknames = {};
     ctx.gs.markModified("nicknames");
+    for (const c of caught) await markChicken(ctx, c.id, c.by);
   }
   schedule(ctx);
   return commit(ctx);
@@ -399,7 +415,7 @@ export function startGame(roomId: string, hostUserId: string) {
     await randomizeSeats(roomId);
     const docs = await RoomPlayer.find({ roomId }).sort({ seatOrder: 1 });
     const players = docs.map((p) => ({ clerkUserId: p.clerkUserId, username: p.username, seatOrder: p.seatOrder }));
-    const s = initialState(players);
+    const s = initialState(players, room.cardsPerPlayer);
 
     const gs = await GameState.create({ roomId, ...s, readyPlayers: [] });
     room.status = "playing";
@@ -487,16 +503,28 @@ export function markReady(roomId: string, userId: string) {
   });
 }
 
+/** How long the last challenge stays on screen before the first card. */
+export const CHALLENGE_SHOW_MS = 2500;
+
 /** Throw a challenge at another player during the challenge window. */
 export function throwChallenge(roomId: string, userId: string, targetId: string) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);
     mustBeSeated(ctx, userId);
     if (ctx.gs.phase !== "challenge") return mapGameState(ctx.gs); // the window already closed
-    // Practice bots can be challenged too; they answer at once.
+    // Practice bots can be challenged too.
     const online = (uid: string) => isBotId(uid) || ctx.docs.find((d) => d.clerkUserId === uid)?.status === "online";
     const now = Date.now();
     writeState(ctx.gs, issueChallenge(engineState(ctx.gs), ctx.players, userId, targetId, now, online));
+    if (ctx.gs.challengeStake) {
+      // One challenge a round, so the thrower is done. If that was everyone, leave
+      // a moment to see it before the first card.
+      ctx.gs.readyPlayers = [...new Set([...(ctx.gs.readyPlayers ?? []), userId])];
+      const soon = now + CHALLENGE_SHOW_MS;
+      if (everyoneDone(ctx) && (ctx.gs.turnDeadline?.getTime() ?? Infinity) > soon) ctx.gs.turnDeadline = new Date(soon);
+      return commit(ctx);
+    }
+    // Old rule: the target answers first.
     if (isBotId(targetId)) {
       const accept = botBrain.thinkAnswer(seeAs(ctx, targetId), cautionOf(targetId));
       writeState(ctx.gs, respondChallenge(engineState(ctx.gs), targetId, accept, now));
@@ -510,7 +538,8 @@ export function throwChallenge(roomId: string, userId: string, targetId: string)
 }
 
 /**
- * Declining a challenge earns the 🐔 nickname for the round, and is counted
+ * Missing your bid when challenged (or, in old games, declining) earns the 🐔
+ * nickname for the round, and is counted
  * (roastStats.<uid>.chicken) for the player's profile stats. The count is a
  * direct $inc so it can't overwrite roast hits being counted at the same time.
  */
@@ -520,7 +549,7 @@ async function markChicken(ctx: Ctx, uid: string, by: string) {
   await GameState.updateOne({ roomId: ctx.roomId }, { $inc: { [`roastStats.${uid}.chicken`]: 1 } });
 }
 
-/** Accept or decline the challenge thrown at you. Declining earns the 🐔 nickname. */
+/** Old rule only: accept or decline the challenge thrown at you. Declining earns the 🐔 nickname. */
 export function answerChallenge(roomId: string, userId: string, accept: boolean) {
   return locked(roomId, async () => {
     const ctx = await mustLoad(roomId);

@@ -39,6 +39,8 @@ export interface BotView {
   trick: { seat: number; card: number }[];
   /** Accepted duels, as seats. */
   duels: { from: number; to: number }[];
+  /** Points a challenge is worth; missing in games under the old duel rule. */
+  stake?: number;
   lastRound: boolean;
 }
 
@@ -60,6 +62,7 @@ export function botView(s: EngineState, players: PlayerInput[], botId: string, t
     duels: (s.challenges ?? [])
       .filter((c) => c.status === "accepted")
       .map((c) => ({ from: at(c.challengerId), to: at(c.targetId) })),
+    stake: s.challengeStake,
     lastRound: s.currentRound >= totalRounds,
   };
 }
@@ -179,6 +182,10 @@ function valueOf(v: BotView, bids: number[], got: number[]): number {
   const made = (p: number) => got[p] >= bids[p];
   const pts = bids.map((b, p) => (made(p) ? b : 0));
   for (const d of v.duels) {
+    if (v.stake) {
+      pts[d.from] += made(d.to) ? -v.stake : v.stake;
+      continue;
+    }
     pts[d.to] += made(d.to) ? bids[d.to] : -bids[d.to];
     pts[d.from] += made(d.to) ? -bids[d.from] : bids[d.to];
   }
@@ -303,6 +310,7 @@ export function thinkChallenge(v: BotView, target: number, rand: Rand = Math.ran
   if (!v.bids) return -1;
   if (v.level === "easy") return rand() < 0.25 ? 1 : -1; // now and then, for fun
   const p = chanceToMake(v, target, rand);
+  if (v.stake) return v.stake * (1 - 2 * p);
   return (1 - p) * v.bids[target] - p * v.bids[v.me];
 }
 
