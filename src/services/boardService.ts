@@ -71,7 +71,8 @@ async function tallies(opts: { ids?: string[]; since?: Date }) {
         } else {
           t.streak = 0;
         }
-        for (const d of (x.duels ?? []) as { won?: boolean }[]) {
+        for (const d of (x.duels ?? []) as { role?: string; won?: boolean; delta?: number }[]) {
+          if (d.role === "target" && d.delta === 0) continue; // being challenged is not a duel of your own
           if (d.won) t.duelsWon++;
           else t.duelsLost++;
         }

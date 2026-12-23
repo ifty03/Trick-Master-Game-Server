@@ -9,6 +9,7 @@ import {
   allBidsSubmitted,
   calculateRoundResults,
   calculateTrickPoints,
+  challengeStakeFor,
   dealCards,
   determineTrickWinner,
   generateDeck,
@@ -37,6 +38,10 @@ export interface EngineState {
   scores: Record<string, number>;
   /** This round's challenges (duels). */
   challenges?: Challenge[];
+  /** Points a challenge wins or loses. Missing in games started under the old duel rule. */
+  challengeStake?: number;
+  /** Who each player challenged last round: they must pick someone else now. */
+  lastChallenged?: Record<string, string>;
   /** The trick just completed, so apps can animate it without seeing other hands. */
   lastTrick?: TrickCard[];
 }
@@ -91,7 +96,7 @@ function emptyMaps(players: PlayerInput[]) {
   return { bids, tricks };
 }
 
-export function initialState(players: PlayerInput[]): EngineState {
+export function initialState(players: PlayerInput[], cardsPerPlayer?: number): EngineState {
   const dealerSeat = getDealerForRound(1, players.length);
   const { bids, tricks } = emptyMaps(players);
   const scores: Record<string, number> = {};
@@ -107,6 +112,7 @@ export function initialState(players: PlayerInput[]): EngineState {
     tricksCollected: tricks,
     currentTrick: [],
     scores,
+    ...(cardsPerPlayer ? { challengeStake: challengeStakeFor(players.length, cardsPerPlayer), lastChallenged: {} } : {}),
   };
 }
 
@@ -168,7 +174,9 @@ export function applyBid(
 
 /**
  * Throw a challenge. Limits: one sent and one received per player per round,
- * nobody challenges themselves, and a 0 bid can't be challenged.
+ * nobody challenges themselves, a 0 bid can't be challenged, and nobody picks
+ * the same player two rounds in a row (unless there are only two players).
+ * It counts at once; without a stake (old rule) the target answers first.
  * `canBeChallenged` lets the caller rule out players who are away.
  */
 export function issueChallenge(
@@ -190,7 +198,15 @@ export function issueChallenge(
   if (live.some((c) => c.challengerId === challengerId)) throw new EngineError("You already threw a challenge this round");
   if (live.some((c) => c.targetId === targetId)) throw new EngineError(`${target.username} has already been challenged`);
 
+  if (prev.challengeStake && players.length > 2 && prev.lastChallenged?.[challengerId] === targetId) {
+    throw new EngineError(`You challenged ${target.username} last round. Pick someone else`);
+  }
+
   const s = clone(prev);
+  if (prev.challengeStake) {
+    s.challenges!.push({ challengerId, targetId, status: "accepted", createdAt: now, expiresAt: now });
+    return s;
+  }
   s.challenges!.push({ challengerId, targetId, status: "pending", createdAt: now, expiresAt: now + CHALLENGE_REPLY_MS });
   return s;
 }
@@ -266,13 +282,19 @@ export function applyPlay(
   const roundOver = players.every((p) => (s.hands[p.clerkUserId] ?? []).length === 0);
   if (!roundOver) return { state: s, trickWinner: winner, gameFinished: false };
 
-  const roundResults = calculateRoundResults(players, s.bids, s.tricksCollected, s.challenges ?? []);
+  const roundResults = calculateRoundResults(players, s.bids, s.tricksCollected, s.challenges ?? [], s.challengeStake);
   roundResults.forEach((r) => {
     s.scores[r.clerk_user_id] = (s.scores[r.clerk_user_id] ?? 0) + r.points_earned;
   });
   const gameFinished = s.currentRound >= totalRounds;
   s.phase = gameFinished ? "finished" : "scoring";
   return { state: s, trickWinner: winner, roundResults, gameFinished };
+}
+
+/** Players who were challenged and did miss: they are the 🐔 until the next results. */
+export function caughtOut(s: EngineState, results: RoundResult[]): { id: string; by: string }[] {
+  if (!s.challengeStake) return [];
+  return results.flatMap((r) => (r.duels ?? []).filter((d) => d.role === "target" && !d.won).map((d) => ({ id: r.clerk_user_id, by: d.opponentId })));
 }
 
 export function nextRound(prev: EngineState, players: PlayerInput[]): EngineState {
@@ -288,6 +310,7 @@ export function nextRound(prev: EngineState, players: PlayerInput[]): EngineStat
   s.bidsRevealed = false;
   s.tricksCollected = tricks;
   s.currentTrick = [];
+  if (s.challengeStake) s.lastChallenged = Object.fromEntries((prev.challenges ?? []).map((c) => [c.challengerId, c.targetId]));
   s.challenges = [];
   s.lastTrick = [];
   return s;

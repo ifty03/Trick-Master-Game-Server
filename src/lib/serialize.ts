@@ -107,6 +107,8 @@ export function mapGameState(doc: any) {
     nicknames?: Record<string, { id: string; by: string }>;
     roastStats?: Record<string, Record<string, number>>;
     challenges?: { challengerId: string; targetId: string; status: string; createdAt: number; expiresAt: number }[];
+    challengeStake?: number | null;
+    lastChallenged?: Record<string, string>;
     lastRoundResults?: unknown[];
   };
   return {
@@ -139,6 +141,8 @@ export function mapGameState(doc: any) {
       created_at: new Date(c.createdAt).toISOString(),
       expires_at: new Date(c.expiresAt).toISOString(),
     })),
+    challenge_stake: d.challengeStake ?? null,
+    last_challenged: d.lastChallenged ?? {},
     round_results: d.lastRoundResults ?? [],
     // Kept so older app versions don't break; the rejoin countdown is gone.
     waiting_for_player: null,
@@ -149,9 +153,17 @@ export function mapGameState(doc: any) {
  * What one player may see of a game: their own hand only, and how many cards
  * everyone holds. Anyone else (a spectator) sees no hands at all.
  */
-export function viewFor<T extends { hands?: Record<string, number[]> }>(state: T, userId?: string): T {
+export function viewFor<
+  T extends { hands?: Record<string, number[]>; phase?: string; bids?: Record<string, number | null>; bids_revealed?: boolean },
+>(state: T, userId?: string): T {
   const own = userId ? state.hands?.[userId] : undefined;
-  return { ...state, hands: own ? { [userId!]: own } : {} };
+  // Bids are sealed until everyone has bid: the others only show as made (0), not how big.
+  const sealed = state.phase === "bidding" && !state.bids_revealed && state.bids;
+  return {
+    ...state,
+    hands: own ? { [userId!]: own } : {},
+    ...(sealed ? { bids: Object.fromEntries(Object.entries(sealed).map(([k, v]) => [k, k === userId || v === null || v === undefined ? v : 0])) } : {}),
+  };
 }
 
 export function mapGameHistory(doc: any) {

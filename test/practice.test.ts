@@ -93,9 +93,9 @@ describe("practice vs bots", () => {
     expect(await RoomPlayer.countDocuments({ roomId: r2._id })).toBe(2);
   });
 
-  it("lets you challenge a bot, which answers straight away", async () => {
+  it("lets you challenge a bot, and a bot that misses is the chicken", async () => {
     vi.spyOn(botBrain, "thinkChallenge").mockReturnValue(-1); // bots never challenge
-    vi.spyOn(botBrain, "thinkAnswer").mockReturnValue(false); // a bot declines
+    vi.spyOn(botBrain, "thinkBid").mockReturnValue(9999); // nobody can make this
     const { room } = await practice({ challengeMode: true, bots: 2 });
     const roomId = String(room._id);
     let challenged = false;
@@ -109,12 +109,12 @@ describe("practice vs bots", () => {
       chicken = bot;
       await svc.throwChallenge(roomId, "me", bot);
       const after = (await GameState.findOne({ roomId }))!;
-      expect((after.challenges as any[])[0]).toMatchObject({ challengerId: "me", targetId: bot, status: "declined" });
-      expect((after as any).nicknames[bot]).toEqual({ id: "chicken", by: "me" });
+      expect((after.challenges as any[])[0]).toMatchObject({ challengerId: "me", targetId: bot, status: "accepted" });
     });
     expect(challenged).toBe(true);
-    // The decline is counted for the profile stats.
-    if (chicken) expect(((await GameHistory.findOne({ roomId }).lean())!.roastStats as any)[chicken]).toEqual({ chicken: 1 });
+    // The miss is counted for the profile stats.
+    expect(chicken).toBeTruthy();
+    expect(((await GameHistory.findOne({ roomId }).lean())!.roastStats as any)[chicken]).toEqual({ chicken: 1 });
   }, 60_000);
 
   it("sometimes has a bot challenge you", async () => {
@@ -126,11 +126,11 @@ describe("practice vs bots", () => {
     await playOut(roomId, async () => {
       const gs = (await GameState.findOne({ roomId }))!;
       seen = gs.challenges as any[];
-      if (seen.some((c) => c.targetId === "me" && c.status === "pending")) await svc.answerChallenge(roomId, "me", true);
     });
     expect(seen.length).toBe(1);
     expect(isBotId(seen[0].challengerId)).toBe(true);
     expect(seen[0].targetId).toBe("me");
+    expect(seen[0].status).toBe("accepted");
   }, 60_000);
 
   it("uses the chosen bot level, normal if none was chosen", async () => {

@@ -31,7 +31,7 @@ export interface PlayerStats {
   duelsWon: number;
   duelsLost: number;
   duelPoints: number;
-  /** Times you turned down a challenge (🐔). */
+  /** Times you were the 🐔: challenged and missed (or, in old games, declined). */
   chickens: number;
   /** Roast hits you took, by type (slap, punch, chappal, tomato, egg). */
   roastTaken: Record<string, number>;
@@ -96,6 +96,8 @@ export async function playerStats(userId: string): Promise<PlayerStats> {
         streak = 0;
       }
       for (const d of (mine.duels ?? []) as Duel[]) {
+        // Being challenged costs and wins nothing (delta 0): only your own challenges count.
+        if (d.role === "target" && d.delta === 0) continue;
         if (d.won) s.duelsWon++;
         else s.duelsLost++;
         s.duelPoints += d.delta ?? 0;

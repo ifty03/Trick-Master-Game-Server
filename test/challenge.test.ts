@@ -1,4 +1,5 @@
-// Challenge mode (duels): the scoring table agreed on 2026-12-18, the limits,
+// Challenge mode: today's rule (right +stake, wrong −stake, at the end of this file)
+// and the older duel rule, which games already running finish under: the limits,
 // the challenge window, and whole rounds against a real (in-memory) database.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -17,12 +18,13 @@ import {
   startPlay,
   type EngineState,
 } from "../src/lib/engine.js";
-import { calculateRoundResults, type Challenge, type PlayerInput } from "../src/lib/gameLogic.js";
+import { calculateRoundResults, challengeStakeFor, type Challenge, type PlayerInput } from "../src/lib/gameLogic.js";
 import { Room } from "../src/models/Room.js";
 import { RoomPlayer } from "../src/models/RoomPlayer.js";
 import { GameState } from "../src/models/GameState.js";
 import { GameHistory } from "../src/models/GameHistory.js";
 import * as svc from "../src/services/gameService.js";
+import { mapGameState, viewFor } from "../src/lib/serialize.js";
 import { sweepOnce } from "../src/lib/sweeper.js";
 
 const P = (n: number): PlayerInput[] =>
@@ -164,7 +166,8 @@ beforeEach(async () => {
   await Promise.all(Object.values(mongoose.connection.collections).map((c) => c.deleteMany({})));
 });
 
-async function newGame(opts: { challenge?: boolean; rounds?: number } = {}) {
+/** `stake: true` plays by today's rule; otherwise a game that began under the old duel rule. */
+async function newGame(opts: { challenge?: boolean; rounds?: number; stake?: boolean } = {}) {
   const room = await Room.create({
     name: "Duel table",
     creatorId: "u1",
@@ -176,6 +179,7 @@ async function newGame(opts: { challenge?: boolean; rounds?: number } = {}) {
   const roomId = String(room._id);
   for (let i = 1; i <= 3; i++) await RoomPlayer.create({ roomId, clerkUserId: `u${i}`, username: `P${i}`, seatOrder: i });
   await svc.startGame(roomId, "u1");
+  if (!opts.stake) await GameState.updateOne({ roomId }, { $set: { challengeStake: null } });
   return roomId;
 }
 
@@ -303,5 +307,93 @@ describe("challenges in a real game", () => {
     const pr = h.rounds[0].playerResults.find((p) => p.clerkUserId === "u1")!;
     expect((pr as any).duels[0]).toMatchObject({ role: "challenger", opponentName: "P2", won: true, delta: 9999 });
     expect(h.players.find((p) => p.clerkUserId === "u2")!.finalScore).toBe(-9999);
+  });
+});
+
+describe("the simple rule: right +stake, wrong −stake", () => {
+  const players = P(3);
+  const bids = { u1: 30, u2: 40, u3: 20 };
+
+  it("moves only the challenger's score", () => {
+    const right = calculateRoundResults(players, bids, { u1: 0, u2: 0, u3: 20 }, [duel("u1", "u2")], 100);
+    expect(points(right)).toEqual({ u1: 100, u2: 0, u3: 20 }); // u2 missed: 0 as usual
+    const wrong = calculateRoundResults(players, bids, { u1: 30, u2: 40, u3: 0 }, [duel("u1", "u2")], 100);
+    expect(points(wrong)).toEqual({ u1: -70, u2: 40, u3: 0 }); // u2 made it: 40 as usual
+  });
+
+  it("is worth less at small tables", () => {
+    expect([challengeStakeFor(4, 10), challengeStakeFor(3, 10), challengeStakeFor(10, 5)]).toEqual([100, 100, 100]);
+    expect([challengeStakeFor(2, 10), challengeStakeFor(4, 7)]).toEqual([50, 50]);
+    expect([challengeStakeFor(3, 5), challengeStakeFor(2, 5)]).toEqual([25, 25]);
+  });
+
+  it("counts at once, and not on the same player two rounds in a row", () => {
+    const open = (n: number, last: Record<string, string>): EngineState => ({
+      ...toWindow(P(n), { u1: 30, u2: 40, u3: 20 }),
+      challengeStake: 100,
+      lastChallenged: last,
+    });
+    const s = issueChallenge(open(3, { u3: "u2" }), players, "u1", "u2", 1000);
+    expect(s.challenges![0].status).toBe("accepted");
+    expect(() => issueChallenge(s, players, "u1", "u3", 1000)).toThrow(/already threw/);
+    expect(() => issueChallenge(open(3, { u1: "u2" }), players, "u1", "u2", 1000)).toThrow(/last round/);
+    expect(issueChallenge(open(3, { u1: "u2" }), players, "u1", "u3", 1000).challenges).toHaveLength(1);
+    // With two players there is nobody else to pick.
+    expect(issueChallenge(open(2, { u1: "u2" }), P(2), "u1", "u2", 1000).challenges).toHaveLength(1);
+  });
+
+  it("plays through a real game: stake, 🐔, history and the next round's limit", async () => {
+    const roomId = await newGame({ stake: true });
+    await dealAndBid(roomId, { u1: 0, u2: 9999, u3: 0 });
+    await svc.throwChallenge(roomId, "u1", "u2");
+    let gs = await state(roomId);
+    expect(gs.challengeStake).toBe(25);
+    expect((gs.challenges as any[])[0].status).toBe("accepted");
+    expect(gs.readyPlayers).toEqual(["u1"]);
+
+    // The last one to act leaves a moment to see the challenge, then play starts.
+    await svc.challengeDone(roomId, "u2");
+    expect((await state(roomId)).phase).toBe("challenge");
+    await svc.challengeDone(roomId, "u3");
+    gs = await playOut(roomId);
+    expect(gs.phase).toBe("scoring");
+    expect(gs.scores).toMatchObject({ u1: 25, u2: 0, u3: 0 });
+    expect((gs as any).nicknames.u2).toEqual({ id: "chicken", by: "u1" });
+    expect(mapGameState(gs).challenge_stake).toBe(25);
+
+    for (const u of ["u1", "u2", "u3"]) await svc.markReady(roomId, u);
+    await dealAndBid(roomId, { u1: 0, u2: 9999, u3: 0 });
+    await expect(svc.throwChallenge(roomId, "u1", "u2")).rejects.toThrow(/last round/);
+    await svc.throwChallenge(roomId, "u3", "u2");
+    for (const u of ["u1", "u2"]) await svc.challengeDone(roomId, u);
+    expect((await state(roomId)).phase).toBe("playing");
+    await playOut(roomId);
+    const h = (await GameHistory.findOne({ roomId }).lean())!;
+    expect((h.roastStats as any).u2).toEqual({ chicken: 2 });
+  });
+
+  it("starts play shortly after the last challenge", async () => {
+    const roomId = await newGame({ stake: true });
+    await dealAndBid(roomId, { u1: 0, u2: 9999, u3: 0 });
+    for (const u of ["u2", "u3"]) await svc.challengeDone(roomId, u);
+    await svc.throwChallenge(roomId, "u1", "u2");
+    const gs = await state(roomId);
+    expect(gs.phase).toBe("challenge");
+    expect(gs.turnDeadline!.getTime() - Date.now()).toBeLessThanOrEqual(svc.CHALLENGE_SHOW_MS);
+  });
+
+  it("never sends another player's sealed bid", async () => {
+    const roomId = await newGame({ stake: true });
+    let gs = await state(roomId);
+    await svc.shuffleAndDeal(roomId, await seatUser(roomId, gs.dealerSeat));
+    gs = await state(roomId);
+    const first = await seatUser(roomId, gs.currentTurnSeat);
+    await svc.submitBid(roomId, first, 35);
+    const full = mapGameState(await state(roomId));
+    const other = ["u1", "u2", "u3"].find((u) => u !== first)!;
+    expect(viewFor(full, first).bids[first]).toBe(35);
+    expect(viewFor(full, other).bids[first]).toBe(0); // only that they have bid
+    expect(viewFor(full, other).bids[other]).toBeNull();
+    expect(viewFor(full, undefined).bids[first]).toBe(0);
   });
 });

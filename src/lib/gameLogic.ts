@@ -1,8 +1,9 @@
 export type GamePhase = "dealing" | "bidding" | "challenge" | "playing" | "scoring" | "finished";
 
 /**
- * A challenge (duel): the challenger bets the target will NOT make their bid.
- * Only accepted challenges affect scoring.
+ * A challenge: the challenger bets the target will NOT make their bid. It counts
+ * at once ("accepted"); only games from before the stake rule still ask the
+ * target to accept or decline.
  */
 export interface Challenge {
   challengerId: string;
@@ -115,8 +116,23 @@ export function calculateTrickPoints(trick: TrickCard[]): number {
 }
 
 /**
+ * What a challenge is worth: right +stake, wrong −stake. Smaller at small tables,
+ * so it stays about a tenth or less of what a player collects in a round.
+ */
+export function challengeStakeFor(playerCount: number, cardsPerPlayer: number): number {
+  const deck = playerCount * cardsPerPlayer;
+  const share = (5 * deck * (deck + 1)) / 2 / playerCount;
+  return share >= 600 ? 100 : share >= 300 ? 50 : 25;
+}
+
+/**
  * Round points. Normally you score your bid if you made it, else 0.
- * Each accepted duel then adds to that (C = challenger, T = target, b = bid):
+ *
+ * With a stake, a challenge moves only the challenger's score: +stake if the
+ * target missed, −stake if they made it. The target never gains or loses by it.
+ *
+ * Without one (games started under the old rule), each accepted duel adds
+ * (C = challenger, T = target, b = bid):
  *
  *   T makes:  T gets 2 × T.b  (+T.b on top)   C loses C.b  (C: 0 if made, −C.b if missed)
  *   T misses: T gets −T.b     (−T.b)          C gains T.b  (C: C.b + T.b if made, T.b if missed)
@@ -127,7 +143,8 @@ export function calculateRoundResults(
   players: PlayerInput[],
   bids: Record<string, number | null>,
   tricksCollected: Record<string, number>,
-  challenges: Challenge[] = []
+  challenges: Challenge[] = [],
+  stake?: number | null
 ) {
   const made = (uid: string) => (tricksCollected[uid] ?? 0) >= (bids[uid] ?? 0);
   const nameOf = (uid: string) => players.find((p) => p.clerkUserId === uid)?.username ?? "Player";
@@ -143,9 +160,9 @@ export function calculateRoundResults(
       const tBid = bids[c.targetId] ?? 0;
       const targetMade = made(c.targetId);
       if (c.targetId === uid) {
-        duels.push({ role: "target", opponentId: c.challengerId, opponentName: nameOf(c.challengerId), won: targetMade, delta: targetMade ? tBid : -tBid });
+        duels.push({ role: "target", opponentId: c.challengerId, opponentName: nameOf(c.challengerId), won: targetMade, delta: stake ? 0 : targetMade ? tBid : -tBid });
       } else if (c.challengerId === uid) {
-        duels.push({ role: "challenger", opponentId: c.targetId, opponentName: nameOf(c.targetId), won: !targetMade, delta: targetMade ? -bid : tBid });
+        duels.push({ role: "challenger", opponentId: c.targetId, opponentName: nameOf(c.targetId), won: !targetMade, delta: stake ? (targetMade ? -stake : stake) : targetMade ? -bid : tBid });
       }
     }
 

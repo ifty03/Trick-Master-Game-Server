@@ -59,7 +59,7 @@ async function post(user: string, path: string, body: unknown) {
 }
 const ids = (b: any) => b.rows.map((r: any) => r.clerk_user_id);
 
-type R = { id: string; bid: number; got: number; duels?: { won: boolean }[] };
+type R = { id: string; bid: number; got: number; duels?: { won: boolean; role?: string; delta?: number }[] };
 /** A finished game with these rounds (each round: the players' bids and results). */
 async function game(rounds: R[][], opts: { at?: Date; chickens?: Record<string, number> } = {}) {
   const players = [...new Set(rounds.flat().map((r) => r.id))];
@@ -72,7 +72,7 @@ async function game(rounds: R[][], opts: { at?: Date; chickens?: Record<string, 
     players: players.map((id, i) => ({ clerkUserId: id, username: id, finalScore: 0, rank: i + 1 })),
     rounds: rounds.map((rs, i) => ({
       roundNumber: i + 1,
-      playerResults: rs.map((r) => ({ clerkUserId: r.id, username: r.id, bid: r.bid, collected: r.got, pointsEarned: 0, ...(r.duels ? { duels: r.duels.map((d) => ({ role: "target", delta: 0, ...d })) } : {}) })),
+      playerResults: rs.map((r) => ({ clerkUserId: r.id, username: r.id, bid: r.bid, collected: r.got, pointsEarned: 0, ...(r.duels ? { duels: r.duels.map((d) => ({ role: "challenger", delta: 25, ...d })) } : {}) })),
     })),
     roastStats: Object.fromEntries(Object.entries(opts.chickens ?? {}).map(([id, n]) => [id, { chicken: n }])),
     completedAt: opts.at ?? new Date(),
@@ -159,7 +159,7 @@ describe("category boards", () => {
   it("best streak, duels won, and the hall of shame among friends", async () => {
     await game([
       [{ id: "u1", bid: 10, got: 10 }, { id: "u2", bid: 10, got: 0, duels: [{ won: false }] }],
-      [{ id: "u1", bid: 10, got: 10, duels: [{ won: true }, { won: true }] }, { id: "u2", bid: 10, got: 10 }],
+      [{ id: "u1", bid: 10, got: 10, duels: [{ won: true }, { won: true }] }, { id: "u2", bid: 10, got: 10, duels: [{ won: true, role: "target", delta: 0 }] }],
       [{ id: "u1", bid: 10, got: 0 }, { id: "u2", bid: 10, got: 10 }],
       [{ id: "u1", bid: 10, got: 10 }, { id: "u2", bid: 10, got: 10, duels: [{ won: true }] }],
     ], { chickens: { u2: 3, u1: 1 } });
